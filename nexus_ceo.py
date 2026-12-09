@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v17.0"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v17.0.1"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -11991,8 +11991,9 @@ def handle_schatten(message):
 def handle_trend(message):
     """v17: /trend - Stand der Trend-Strategie (echt und virtuell)."""
     try:
+        h = capital_session.get_headers()
         with _trend_lock:
-            text = trend_bericht()
+            text = trend_bericht(h)
         _bot_send_raw(MY_CHAT_ID, text)
     except Exception as e:
         _bot_send_raw(MY_CHAT_ID, f"📈 Trend: {str(e)[:200]}")
@@ -13142,8 +13143,17 @@ def trend_lauf(h):
             pass
 
 
-def trend_bericht():
+def trend_bericht(h=None):
     d = _trend_laden()
+    # v17.0.1: aktueller Kurs und Ergebnis (R, bei echten Positionen auch Euro laut Capital.com)
+    positionen, pos_kurse = [], {}
+    if h:
+        try:
+            positionen = get_positions(h) or []
+            for x in positionen:
+                pos_kurse[x["market"]["epic"]] = (float(x["market"].get("bid") or 0), float(x["market"].get("offer") or 0))
+        except Exception:
+            positionen = []
     z = [f"📈 TREND-STRATEGIE: {'AN' if trend_aktiv() else 'AUS (STRATEGIE=' + STRATEGIE + ')'}",
          f"Märkte echt: {', '.join(TREND_MAERKTE)}",
          f"Stop {TREND_SL_ATR:g} × Tagesspanne, Nachziehen {TREND_TRAIL_ATR:g} ×, ab +{TREND_SICHERN_AB_R:g} R "
@@ -13151,10 +13161,28 @@ def trend_bericht():
     for titel, virt in (("ECHTE POSITIONEN", False), ("VIRTUELL (nur Protokoll)", True)):
         offen = [p for p in d["positionen"] if bool(p.get("virtuell")) == virt]
         z.append(f"{titel}: {len(offen)} offen")
+        summe_r, summe_eur = 0.0, 0.0
         for p in offen:
             vz = 1 if p["dir"] == "BUY" else -1
-            z.append(f"  {p['sym']} {p['dir']} @ {p['entry']:g} | Stop {p['sl']:g} | bester Kurs {p['best']:g} "
-                     f"({vz * (p['best'] - p['entry']) / p['R']:+.2f} R) | seit {datetime.fromtimestamp(p['start']):%d.%m.}")
+            jetzt_txt = ""
+            if h:
+                q = _trend_kurs(h, p["epic"], pos_kurse)
+                if q:
+                    kurs = q[0] if p["dir"] == "BUY" else (q[1] or q[0])
+                    r_jetzt = vz * (kurs - p["entry"]) / p["R"] if p["R"] else 0.0
+                    summe_r += r_jetzt
+                    jetzt_txt = f"\n     jetzt {kurs:g} = {r_jetzt:+.2f} R"
+                    if not virt:
+                        upl = sum(float(x["position"].get("upl", 0) or 0) for x in positionen
+                                  if x["market"]["epic"] == p["epic"] and x["position"]["direction"] == p["dir"])
+                        summe_eur += upl
+                        jetzt_txt += f" ({upl:+.2f} €)"
+            r_stop = vz * (p["sl"] - p["entry"]) / p["R"] if p["R"] else -1.0
+            z.append(f"  {p['sym']} {p['dir']} @ {p['entry']:g} | Stop {p['sl']:g} ({r_stop:+.2f} R) | bester Kurs "
+                     f"{p['best']:g} ({vz * (p['best'] - p['entry']) / p['R']:+.2f} R) | seit "
+                     f"{datetime.fromtimestamp(p['start']):%d.%m.}{jetzt_txt}")
+        if h and offen:
+            z.append(f"  zusammen jetzt: {summe_r:+.2f} R" + ("" if virt else f" ({summe_eur:+.2f} €)"))
         fertig = [v for v in d["verlauf"] if bool(v.get("virtuell")) == virt]
         if fertig:
             rs = [v["r"] for v in fertig]
