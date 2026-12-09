@@ -36,3 +36,8 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# --- v16.4 Backtest: Kerzen-Zwischenspeicher und Bericht ---
+bt_cache/
+nexus_backtest_bericht.txt
+nexus_schatten.json

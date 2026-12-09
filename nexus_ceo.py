@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v16.3"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v16.4"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -12648,7 +12648,8 @@ def _schatten_kurs(h, epic, richtung, pos_kurse):
     if not q:
         return 0.0
     bid, ask = q
-    return bid if richtung == "BUY" else (ask or bid)
+    # v16.4: wie update_trailing_sl immer den Bid-Kurs nehmen (sonst weicht "So wie jetzt" vom echten Bot ab)
+    return bid or ask
 
 
 def schatten_lauf(h):
@@ -12708,6 +12709,16 @@ def schatten_lauf(h):
             kurs = _schatten_kurs(h, rec["epic"], rec["dir"], pos_kurse)
             if kurs <= 0:
                 continue
+            # v16.4: Stunden-ATR wie der echte Mirror-TP regelmaessig neu holen (hoechstens stuendlich)
+            if (rec.get("mults") and jetzt - rec.get("atr_ts", rec["start"]) >= 3600
+                    and not (rec["var"]["jetzt"]["zu"] and rec["var"]["geduld"]["zu"])):
+                try:
+                    _a = float(get_atr_stop_loss(rec["epic"], kurs, rec["dir"])[1] or 0)
+                    if _a > 0:
+                        rec["atr"] = _a
+                except Exception:
+                    pass
+                rec["atr_ts"] = jetzt
             schatten_schritt(rec, kurs, jetzt)
             ver = rec.setdefault("verlauf", [])
             if not ver or jetzt - ver[-1][0] >= 3600 - 60:
