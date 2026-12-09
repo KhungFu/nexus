@@ -3,16 +3,18 @@
 NEXUS-Backtest (v16.4) - welche EINSTIEGSREGEL hätte mit welchem AUSSTIEG am besten funktioniert?
 
 Nur lesend: holt Tages- und 4-Stunden-Kerzen von Capital.com (eigene Anmeldung, kein Kontowechsel,
-keine Order) und rechnet fünf Einstiegsregeln mit drei Ausstiegsregeln nach.
+keine Order) und rechnet fünf Einstiegsregeln mit fünf Ausstiegsregeln nach. Dazu: Übernachtkosten,
+Nachbarwerte der Parameter (Glückstreffer-Prüfung) und ein Depot mit höchstens 5 Positionen in Euro.
 
   python3 nexus_backtest.py                      # alle TRADING_ASSETS, 2 Jahre
   python3 nexus_backtest.py --tage 365           # nur 1 Jahr
   python3 nexus_backtest.py --maerkte GOLD,SILVER
   python3 nexus_backtest.py --telegram           # Kurzfassung zusätzlich an Telegram
   python3 nexus_backtest.py --neu                # Kerzen neu laden statt aus dem Zwischenspeicher
+  python3 nexus_backtest.py --risiko 0.5 --depot 2000 --swap 0.02   # Euro-Rechnung und Swap je Tag in %
 
 Ergebnis in R: 1 R = Abstand Einstieg -> Anfangs-Stop. Spread ist enthalten (Kauf zum Ask, Verkauf zum Bid),
-Übernachtkosten (Swap) und Positionslimits des Bots nicht. Geprüft wird in zwei Zeithälften:
+Swap als Schätzung (--swap, % des Positionswerts je Tag). Geprüft wird in zwei Zeithälften:
 Teil A (ältere 60 %) und Teil B (neuere 40 %). Eine Regel taugt nur, wenn sie in BEIDEN Teilen im Plus ist.
 """
 import argparse
@@ -23,7 +25,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.0 (NEXUS v16.4)"
+VERSION = "1.1 (NEXUS v16.4.1)"
 HIER = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HIER, "bt_cache")
 BERICHT = os.path.join(HIER, "nexus_backtest_bericht.txt")
@@ -256,14 +258,14 @@ EINSTIEGE = {
 }
 
 
-def signale(tag):
-    """Liste (Index, Richtung) je Regel. Zustandsregeln (E1, E2, E5) gelten jeden Tag, an dem sie erfüllt sind."""
-    c = [(b + a) / 2 for b, a in zip([x["b"][3] for x in tag], [x["a"][3] for x in tag])]
+def signale(tag, ema_lang=200):
+    """Richtung je Tag und Regel (None = kein Signal). E1, E2, E5 gelten jeden Tag, an dem sie erfüllt sind."""
+    c = [(x["b"][3] + x["a"][3]) / 2 for x in tag]
     h = [(x["b"][1] + x["a"][1]) / 2 for x in tag]
     l = [(x["b"][2] + x["a"][2]) / 2 for x in tag]
     ma9, ma26 = sma(c, 9), sma(c, 26)
     ax, r14, r2 = adx(h, l, c), rsi(c, 14), rsi(c, 2)
-    e50, e200 = ema(c, 50), ema(c, 200)
+    e50, el = ema(c, 50), ema(c, ema_lang)
     st = supertrend(h, l, c)
     s = {k: [None] * len(c) for k in EINSTIEGE}
     for i in range(1, len(c)):
@@ -272,9 +274,9 @@ def signale(tag):
             ok = d and ax[i] > 20 and ((d == "BUY" and r14[i] < 70) or (d == "SELL" and r14[i] > 30))
             if ok:
                 s["E1"][i] = d
-                if e200[i] is not None and i >= 5 and e50[i - 5] is not None:
-                    trend_auf = c[i] > e200[i] and e50[i] > e50[i - 5]
-                    trend_ab = c[i] < e200[i] and e50[i] < e50[i - 5]
+                if el[i] is not None and i >= 5 and e50[i - 5] is not None:
+                    trend_auf = c[i] > el[i] and e50[i] > e50[i - 5]
+                    trend_ab = c[i] < el[i] and e50[i] < e50[i - 5]
                     if (d == "BUY" and trend_auf) or (d == "SELL" and trend_ab):
                         s["E2"][i] = d
         if i >= 20:
@@ -282,13 +284,12 @@ def signale(tag):
             s["E3"][i] = "BUY" if c[i] > hoch else "SELL" if c[i] < tief else None
         if st[i] is not None and st[i - 1] is not None and st[i] != st[i - 1]:
             s["E4"][i] = "BUY" if st[i] == 1 else "SELL"
-        if e200[i] is not None and r2[i] is not None:
-            if c[i] > e200[i] and r2[i] < 10:
+        if el[i] is not None and r2[i] is not None:
+            if c[i] > el[i] and r2[i] < 10:
                 s["E5"][i] = "BUY"
-            elif c[i] < e200[i] and r2[i] > 90:
+            elif c[i] < el[i] and r2[i] > 90:
                 s["E5"][i] = "SELL"
-    tatr = atr(h, l, c, 14)
-    return s, tatr
+    return s, atr(h, l, c, 14)
 
 
 # ---------------------------------------------------------------- Ausstiegsregeln (auf 4-Stunden-Kerzen)
@@ -296,43 +297,50 @@ AUSSTIEGE = {
     "X1": "Heute (Stufen + Stop auf Einstieg)",
     "X2": "Fester Stop/Ziel 1:2",
     "X3": "Nachgezogener ATR-Stop (Chandelier)",
+    "X4": "Hälfte bei +1 R, Rest Chandelier",
+    "X5": "Chandelier + 50 % Gewinnsicherung",
 }
+STD_PARAM = {"sl": 2.0, "trail": 3.0, "ema": 200}
 
 
-def handel(k4, start, side, atr_d, atr_h, art):
-    """Simuliert einen Trade ab Kerze start. Rückgabe (R, Index Ende, Grund). Konservativ: Stop vor Ziel
-    in derselben Kerze; Teilverkäufe und Stop-Nachziehen wirken erst ab der nächsten Kerze."""
+def handel(k4, start, side, atr_d, atr_h, art, sl_m=2.0, trail_m=3.0, swap=0.0):
+    """Simuliert einen Trade ab Kerze start. Rückgabe (R, Index Ende, Grund).
+    Konservativ: in einer Kerze zuerst der Stop, dann Ziel/Teilverkauf; Nachziehen wirkt ab der nächsten Kerze.
+    X3: Stop sl_m x Tages-ATR, danach trail_m x Tages-ATR hinter dem besten Kurs, kein Ziel.
+    X4: wie X3, aber bei +1 R die Hälfte verkaufen und den Stop auf den Einstieg.
+    X5: wie X3, und ab +1 R wird mindestens die Hälfte des besten Buchgewinns gesichert."""
     vz = 1 if side == "BUY" else -1
     k0 = k4[start]
-    entry = k0["a"][0] if side == "BUY" else k0["b"][0]          # Einstieg zum Eröffnungskurs, Kaufseite
+    entry = k0["a"][0] if side == "BUY" else k0["b"][0]
     if art == "X1":
         dist = min(zahl("SL_ATR_MULT", 0.75) * atr_d, entry * zahl("SL_MAX_PCT", 6.0) / 100)
-        tp_d = 3 * dist
-        max_kerzen = 20 * 6
+        tp_d, max_kerzen = 3 * dist, 20 * 6
     elif art == "X2":
         dist, tp_d, max_kerzen = 1.5 * atr_d, 3.0 * atr_d, 20 * 6
     else:
-        dist, tp_d, max_kerzen = 2.0 * atr_d, None, 60 * 6
+        dist, tp_d, max_kerzen = sl_m * atr_d, None, 60 * 6
     if dist <= 0:
         return None
-    sl, tp = entry - vz * dist, (entry + vz * tp_d if tp_d else None)
-    R = dist
-    rest, erl, stufen, peak = 1.0, 0.0, [], entry
+    sl, tp, R = entry - vz * dist, (entry + vz * tp_d if tp_d else None), dist
+    rest, erl, stufen, peak, halb = 1.0, 0.0, [], entry, False
     mults = [zahl("MIRROR_TP_LEVEL_1_MULT", 1.0), zahl("MIRROR_TP_LEVEL_2_MULT", 2.0),
              zahl("MIRROR_TP_LEVEL_3_MULT", 3.0)] if os.getenv("MIRROR_TP_ENABLED", "true").lower() == "true" else []
     anteil = zahl("MIRROR_TP_CLOSE_PCT", 25.0) / 100
-    for j in range(start, min(len(k4), start + max_kerzen)):
+
+    def fertig(r, j, grund):
+        tage = (j - start + 1) / 6
+        return r - tage * swap / 100 * entry / R, j, grund
+
+    ende = min(len(k4), start + max_kerzen)
+    for j in range(start, ende):
         k = k4[j]
-        # Ausstiegsseite: Kauf schließt zum Bid, Verkauf zum Ask
         o, hi, lo = (k["b"][0], k["b"][1], k["b"][2]) if side == "BUY" else (k["a"][0], k["a"][1], k["a"][2])
         gegen, fuer = (lo, hi) if side == "BUY" else (hi, lo)
-        if vz * (gegen - sl) <= 0:                                  # Stop
-            fill = min(o, sl) if side == "BUY" else max(o, sl)
-            if j == start:
-                fill = sl
-            return erl + rest * vz * (fill - entry) / R, j, "Stop"
-        if tp is not None and vz * (fuer - tp) >= 0:               # Ziel
-            return erl + rest * vz * (tp - entry) / R, j, "Ziel"
+        if vz * (gegen - sl) <= 0:
+            fill = sl if j == start else (min(o, sl) if side == "BUY" else max(o, sl))
+            return fertig(erl + rest * vz * (fill - entry) / R, j, "Stop")
+        if tp is not None and vz * (fuer - tp) >= 0:
+            return fertig(erl + rest * vz * (tp - entry) / R, j, "Ziel")
         if art == "X1":
             for i, m in enumerate(mults):
                 if i < len(stufen):
@@ -345,13 +353,9 @@ def handel(k4, start, side, atr_d, atr_h, art):
                 rest -= a
                 stufen.append(lvl)
             if rest <= 1e-9:
-                return erl, j, "Stufen"
+                return fertig(erl, j, "Stufen")
             n = len(stufen)
-            ziel = None
-            if n == 1:
-                ziel = entry * (1 + vz * 0.0003)
-            elif n >= 2:
-                ziel = stufen[n - 2]
+            ziel = entry * (1 + vz * 0.0003) if n == 1 else (stufen[n - 2] if n >= 2 else None)
             if ziel is not None and vz * (ziel - sl) > 0:
                 sl = ziel
             peak = max(peak, hi) if side == "BUY" else min(peak, lo)
@@ -359,44 +363,56 @@ def handel(k4, start, side, atr_d, atr_h, art):
                 t = peak * (1 - vz * 0.05)
                 if vz * (t - sl) > 0:
                     sl = t
-        elif art == "X3":
+        elif art in ("X3", "X4", "X5"):
+            if art == "X4" and not halb and vz * (fuer - (entry + vz * R)) >= 0:
+                erl += 0.5 * 1.0
+                rest, halb = 0.5, True
+                be = entry * (1 + vz * 0.0003)
+                if vz * (be - sl) > 0:
+                    sl = be
             peak = max(peak, hi) if side == "BUY" else min(peak, lo)
-            t = peak - vz * 3 * atr_d
-            if vz * (t - sl) > 0:
-                sl = t
-    j = min(len(k4), start + max_kerzen) - 1
+            ziele = [peak - vz * trail_m * atr_d]
+            gewinn = vz * (peak - entry)
+            if art == "X5" and gewinn >= R:
+                ziele.append(entry + vz * 0.5 * gewinn)
+            for t in ziele:
+                if vz * (t - sl) > 0:
+                    sl = t
+    j = ende - 1
     k = k4[j]
     schluss = k["b"][3] if side == "BUY" else k["a"][3]
-    return erl + rest * vz * (schluss - entry) / R, j, "Zeit" if j < len(k4) - 1 else "offen"
+    return fertig(erl + rest * vz * (schluss - entry) / R, j, "Zeit" if j < len(k4) - 1 else "offen")
 
 
-def markt_testen(sym, tag, k4):
-    """Alle Regel-Kombinationen für einen Markt. Rückgabe Liste von Trades."""
+def markt_testen(sym, tag, k4, kombis, swap):
+    """kombis: Liste (name, e, x, param). Rückgabe Liste von Trades (dict) mit 'k' = Kombinationsname."""
     if len(tag) < 60 or len(k4) < 100:
         return []
-    sig, tatr = signale(tag)
+    import bisect
     k4_t = [x["t"] for x in k4]
     atr4 = atr([(x["b"][1] + x["a"][1]) / 2 for x in k4], [(x["b"][2] + x["a"][2]) / 2 for x in k4],
                [(x["b"][3] + x["a"][3]) / 2 for x in k4], 14)
-    trades = []
-    import bisect
-    for e in EINSTIEGE:
-        for x in AUSSTIEGE:
-            frei_ab = 0                       # erst nach Ende des letzten Trades wieder einsteigen
-            for i, d in enumerate(sig[e]):
-                if not d or tatr[i] is None:
-                    continue
-                nach = (datetime.strptime(tag[i]["t"][:10], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
-                j = bisect.bisect_left(k4_t, nach)
-                if j >= len(k4) - 1 or j < frei_ab or atr4[j - 1 if j else 0] is None:
-                    continue
-                erg = handel(k4, j, d, tatr[i], atr4[j - 1] / 2, x)
-                if not erg:
-                    continue
-                r, ende, grund = erg
-                trades.append({"sym": sym, "e": e, "x": x, "dir": d, "t": k4[j]["t"], "ende": k4[ende]["t"],
-                               "r": r, "grund": grund, "tage": (ende - j) / 6})
-                frei_ab = ende + 6            # Wiedereinstieg frühestens einen Tag später
+    nach_tag = [bisect.bisect_left(k4_t, (datetime.strptime(t["t"][:10], "%Y-%m-%d") + timedelta(days=1))
+                                   .strftime("%Y-%m-%dT%H:%M:%S")) for t in tag]
+    sig_cache, trades = {}, []
+    for name, e, x, prm in kombis:
+        if prm["ema"] not in sig_cache:
+            sig_cache[prm["ema"]] = signale(tag, prm["ema"])
+        sig, tatr = sig_cache[prm["ema"]]
+        frei_ab = 0
+        for i, d in enumerate(sig[e]):
+            if not d or tatr[i] is None:
+                continue
+            j = nach_tag[i]
+            if j >= len(k4) - 1 or j < frei_ab or j == 0 or atr4[j - 1] is None:
+                continue
+            erg = handel(k4, j, d, tatr[i], atr4[j - 1] / 2, x, prm["sl"], prm["trail"], swap)
+            if not erg:
+                continue
+            r, ende, grund = erg
+            trades.append({"k": name, "sym": sym, "e": e, "x": x, "dir": d, "t": k4[j]["t"], "ende": k4[ende]["t"],
+                           "r": r, "grund": grund, "tage": (ende - j + 1) / 6})
+            frei_ab = ende + 6
     return trades
 
 
@@ -417,87 +433,143 @@ def kennzahlen(ts):
             "tage": sum(t["tage"] for t in ts) / len(ts)}
 
 
-def bericht(trades, teilung, maerkte, tage_n):
-    z = [f"NEXUS-Backtest {VERSION} | {datetime.now():%d.%m.%Y %H:%M} | {len(maerkte)} Märkte | {tage_n} Tage",
-         "1 R = Abstand Einstieg -> Anfangs-Stop. Spread enthalten, Swap und Positionslimits nicht.",
-         f"Teil A = bis {teilung[:10]} (ältere 60 %), Teil B = danach (neuere 40 %).", ""]
-    z.append("EINSTIEG x AUSSTIEG              Trades  Treffer  Ø R    Summe R  Gewinnfaktor  max. Rückgang  "
-             "| Teil A Ø R | Teil B Ø R | Haltedauer")
+def portfolio(ts, risiko_eur, max_pos=5):
+    """Trades in zeitlicher Reihenfolge, höchstens max_pos gleichzeitig und je Markt einer. Ergebnis in Euro."""
+    offen, genommen = [], []
+    for t in sorted(ts, key=lambda t: t["t"]):
+        offen = [o for o in offen if o["ende"] > t["t"]]
+        if len(offen) >= max_pos or any(o["sym"] == t["sym"] for o in offen):
+            continue
+        offen.append(t)
+        genommen.append(t)
+    if not genommen:
+        return None
+    kum, top, dd = 0.0, 0.0, 0.0
+    for t in sorted(genommen, key=lambda t: t["ende"]):
+        kum += t["r"] * risiko_eur
+        top = max(top, kum)
+        dd = max(dd, top - kum)
+    return {"n": len(genommen), "eur": kum, "dd": dd, "schnitt": kum / len(genommen)}
+
+
+def gruppe(sym):
+    return next((g for g, m in GRUPPEN.items() if sym in m), "Sonstige")
+
+
+def bericht(alle, teilung, maerkte, a, risiko_eur):
+    z = [f"NEXUS-Backtest {VERSION} | {datetime.now():%d.%m.%Y %H:%M} | {len(maerkte)} Märkte | {a.tage} Tage",
+         f"1 R = Abstand Einstieg -> Anfangs-Stop. Spread enthalten, Swap geschätzt mit {a.swap:g} % je Tag.",
+         f"Teil A = bis {teilung[:10]} (ältere 60 %), Teil B = danach (neuere 40 %).",
+         f"Standard: Stop {STD_PARAM['sl']:g} x Tages-ATR, Nachziehen {STD_PARAM['trail']:g} x ATR, Trend EMA {STD_PARAM['ema']}.", ""]
+    z.append("1) ALLE KOMBINATIONEN (Standardwerte)")
+    z.append("   Kombination                                      Trades Treffer  Ø R    Summe R  Faktor  Rückgang | A Ø R (n)    | B Ø R (n)    | Tage")
     zeilen = []
-    for e, en in EINSTIEGE.items():
-        for x, xn in AUSSTIEGE.items():
-            ts = [t for t in trades if t["e"] == e and t["x"] == x]
+    for e in EINSTIEGE:
+        for x in AUSSTIEGE:
+            name = f"{e}+{x}"
+            ts = [t for t in alle if t["k"] == name]
             k = kennzahlen(ts)
             if not k:
                 continue
             ka = kennzahlen([t for t in ts if t["t"] < teilung])
             kb = kennzahlen([t for t in ts if t["t"] >= teilung])
-            zeilen.append((e, x, k, ka, kb))
+            zeilen.append((name, k, ka, kb))
             pf = "∞" if k["pf"] == float("inf") else f"{k['pf']:.2f}"
-            z.append(f"{e}+{x} {en[:22]:<22}/{xn[:6]:<6} {k['n']:>5}  {k['quote']:5.0f} %  {k['schnitt']:+.3f}  "
-                     f"{k['summe']:+8.1f}  {pf:>8}  {k['dd']:8.1f} R     | "
-                     f"{(ka['schnitt'] if ka else 0):+.3f} ({ka['n'] if ka else 0:>3}) | "
-                     f"{(kb['schnitt'] if kb else 0):+.3f} ({kb['n'] if kb else 0:>3}) | {k['tage']:.1f} T")
+            z.append(f"   {name:<6} {EINSTIEGE[e][:20]:<20} / {AUSSTIEGE[x][:18]:<18} {k['n']:>5}  {k['quote']:4.0f} %  "
+                     f"{k['schnitt']:+.3f}  {k['summe']:+8.1f}  {pf:>5}  {k['dd']:6.1f} R | "
+                     f"{(ka['schnitt'] if ka else 0):+.3f} ({ka['n'] if ka else 0:>4}) | "
+                     f"{(kb['schnitt'] if kb else 0):+.3f} ({kb['n'] if kb else 0:>4}) | {k['tage']:.1f}")
+    z.append("   " + " | ".join(f"{k} = {v}" for k, v in EINSTIEGE.items()))
+    z.append("   " + " | ".join(f"{k} = {v}" for k, v in AUSSTIEGE.items()))
     z.append("")
-    z.append("Legende: " + " | ".join(f"{k} = {v}" for k, v in EINSTIEGE.items()))
-    z.append("         " + " | ".join(f"{k} = {v}" for k, v in AUSSTIEGE.items()))
+    gut = [r for r in zeilen if r[2] and r[3] and r[2]["schnitt"] > 0 and r[3]["schnitt"] > 0
+           and r[2]["n"] >= 30 and r[3]["n"] >= 20]
+    gut.sort(key=lambda r: min(r[2]["schnitt"], r[3]["schnitt"]), reverse=True)
+
+    z.append("2) JE MARKTGRUPPE (Ø R je Trade)")
+    namen = [r[0] for r in zeilen]
+    z.append("   Gruppe     " + " ".join(f"{n:>6}" for n in namen))
+    for g in list(GRUPPEN) + ["Sonstige"]:
+        w = []
+        for n in namen:
+            k = kennzahlen([t for t in alle if t["k"] == n and gruppe(t["sym"]) == g])
+            w.append(f"{k['schnitt']:+.2f}" if k else "  -  ")
+        z.append(f"   {g:<10} " + " ".join(f"{x:>6}" for x in w))
     z.append("")
-    gut = [r for r in zeilen if r[3] and r[4] and r[3]["schnitt"] > 0 and r[4]["schnitt"] > 0
-           and r[3]["n"] >= 20 and r[4]["n"] >= 15]
-    gut.sort(key=lambda r: min(r[3]["schnitt"], r[4]["schnitt"]), reverse=True)
+
+    z.append("3) GLÜCKSTREFFER-PRÜFUNG: Einstieg E2 mit Nachbarwerten (Ø R je Trade, alle / nur Metalle; "
+             "* = in Teil A und B im Plus)")
+    for x in ("X3", "X4", "X5"):
+        z.append(f"   {x} {AUSSTIEGE[x]}")
+        z.append("     Stop  Nachziehen |  EMA 200 alle   Metalle  |  EMA 100 alle   Metalle")
+        for slm in (1.5, 2.0, 2.5):
+            for tr in (2.5, 3.0, 3.5):
+                teile = []
+                for em in (200, 100):
+                    name = f"G-{x}-{slm}-{tr}-{em}"
+                    ts = [t for t in alle if t["k"] == name]
+                    k, km = kennzahlen(ts), kennzahlen([t for t in ts if gruppe(t["sym"]) == "Metalle"])
+                    ka = kennzahlen([t for t in ts if t["t"] < teilung])
+                    kb = kennzahlen([t for t in ts if t["t"] >= teilung])
+                    stern = "*" if ka and kb and ka["schnitt"] > 0 and kb["schnitt"] > 0 else " "
+                    teile.append(f"{(k['schnitt'] if k else 0):+.3f}{stern}({k['n'] if k else 0:>3})  "
+                                 f"{(km['schnitt'] if km else 0):+.3f}")
+                z.append(f"     {slm:>4}  {tr:>9}  |  " + "  |  ".join(teile))
+    z.append("   Gut ist ein Bereich, in dem fast alle Nachbarwerte im Plus sind - nicht der eine beste Wert.")
+    z.append("")
+
+    z.append(f"4) DEPOT IN EURO: höchstens 5 Positionen, je Markt eine, Risiko {a.risiko:g} % von {a.depot:g} € "
+             f"= {risiko_eur:.2f} € je Trade (ohne Zinseszins)")
+    auswahl = [r[0] for r in gut[:4]]
+    if "E1+X1" not in auswahl:
+        auswahl.append("E1+X1")
+    jahre = max(a.tage / 365, 0.1)
+    for n in auswahl:
+        for uni, filt in (("alle Märkte", lambda s: True), ("nur Metalle", lambda s: gruppe(s) == "Metalle")):
+            p = portfolio([t for t in alle if t["k"] == n and filt(t["sym"])], risiko_eur)
+            if p:
+                z.append(f"   {n:<6} {uni:<12}: {p['n']:>4} Trades | {p['eur']:+9.2f} € gesamt | "
+                         f"{p['eur'] / jahre:+8.2f} € je Jahr | größter Rückgang {p['dd']:8.2f} € "
+                         f"({p['dd'] / a.depot * 100:.1f} % des Depots)")
+    z.append("")
     if gut:
-        z.append("IN BEIDEN TEILEN IM PLUS (mind. 20 / 15 Trades), beste zuerst:")
-        for e, x, k, ka, kb in gut[:5]:
-            z.append(f"  {e}+{x}: {EINSTIEGE[e]} | {AUSSTIEGE[x]} -> Ø {k['schnitt']:+.3f} R je Trade, "
+        z.append("EMPFEHLUNG laut Daten (in beiden Zeithälften im Plus, mind. 30 / 20 Trades):")
+        for n, k, ka, kb in gut[:5]:
+            e, x = n.split("+")
+            z.append(f"  {n}: {EINSTIEGE[e]} | {AUSSTIEGE[x]} -> Ø {k['schnitt']:+.3f} R, "
                      f"A {ka['schnitt']:+.3f} / B {kb['schnitt']:+.3f}, {k['n']} Trades")
     else:
-        z.append("KEINE Kombination war in beiden Teilen im Plus. Dann besser nichts umstellen.")
-    heute = next((r for r in zeilen if r[0] == "E1" and r[1] == "X1"), None)
-    if heute:
-        z.append(f"  Zum Vergleich die heutige Regel E1+X1: Ø {heute[2]['schnitt']:+.3f} R, "
-                 f"A {(heute[3]['schnitt'] if heute[3] else 0):+.3f} / B {(heute[4]['schnitt'] if heute[4] else 0):+.3f}")
+        z.append("KEINE Kombination war in beiden Zeithälften im Plus. Dann besser nichts umstellen.")
     z.append("")
-    z.append("JE MARKTGRUPPE (Ø R je Trade, alle Daten):")
-    kopf = "  Gruppe     " + " ".join(f"{e}+{x}" for e in EINSTIEGE for x in AUSSTIEGE)
-    z.append(kopf)
-    for g, mitglieder in list(GRUPPEN.items()) + [("Sonstige", None)]:
-        werte = []
-        for e in EINSTIEGE:
-            for x in AUSSTIEGE:
-                ts = [t for t in trades if t["e"] == e and t["x"] == x and
-                      ((t["sym"] in mitglieder) if mitglieder else
-                       not any(t["sym"] in m for m in GRUPPEN.values()))]
-                k = kennzahlen(ts)
-                werte.append(f"{k['schnitt']:+.2f}" if k else "   - ")
-        z.append(f"  {g:<10} " + " ".join(f"{w:>5}" for w in werte))
-    z.append("")
-    z.append("JE MARKT (Ø R je Trade, Trades) für die beste Kombination und die heutige Regel:")
-    beste = (gut[0][0], gut[0][1]) if gut else ("E1", "X1")
-    for sym in maerkte:
-        b = kennzahlen([t for t in trades if t["sym"] == sym and t["e"] == beste[0] and t["x"] == beste[1]])
-        h = kennzahlen([t for t in trades if t["sym"] == sym and t["e"] == "E1" and t["x"] == "X1"])
-        z.append(f"  {sym:<12} {beste[0]}+{beste[1]}: " + (f"{b['schnitt']:+.2f} R ({b['n']})" if b else "-")
-                 + "   E1+X1: " + (f"{h['schnitt']:+.2f} R ({h['n']})" if h else "-"))
-    z.append("")
-    z.append("Hinweise: Der Bot entscheidet zusätzlich mit KI/Gremium und Regeln, die sich nicht nachrechnen lassen;")
-    z.append("E1 bildet nur den technischen Teil ab. Positionen laufen hier je Markt unabhängig (kein Limit von 5).")
-    z.append("Ein Ergebnis unter etwa 30 Trades je Teil ist Zufall. Nichts davon ist eine Anlageempfehlung.")
+    z.append("Hinweise: KI/Gremium lassen sich nicht nachrechnen; E1 ist nur der technische Teil der Bot-Regel.")
+    z.append("Swap ist eine Schätzung - die echten Sätze stehen bei Capital.com je Markt. Keine Anlageempfehlung.")
     return "\n".join(z), gut
 
 
-def kurzfassung(gut, trades):
-    z = ["🧪 NEXUS-Backtest"]
-    if gut:
-        for e, x, k, ka, kb in gut[:3]:
-            z.append(f"✅ {EINSTIEGE[e]} + {AUSSTIEGE[x]}: Ø {k['schnitt']:+.2f} R ({k['n']} Trades; "
-                     f"A {ka['schnitt']:+.2f} / B {kb['schnitt']:+.2f})")
-    else:
+def kurzfassung(gut, alle, risiko_eur, a):
+    z = ["🧪 NEXUS-Backtest " + VERSION]
+    for n, k, ka, kb in gut[:3]:
+        e, x = n.split("+")
+        p = portfolio([t for t in alle if t["k"] == n], risiko_eur)
+        z.append(f"✅ {EINSTIEGE[e]} + {AUSSTIEGE[x]}: Ø {k['schnitt']:+.2f} R (A {ka['schnitt']:+.2f} / "
+                 f"B {kb['schnitt']:+.2f})" + (f", Depot {p['eur'] / max(a.tage / 365, 0.1):+.0f} €/Jahr" if p else ""))
+    if not gut:
         z.append("Keine Kombination war in beiden Zeithälften im Plus.")
-    h = kennzahlen([t for t in trades if t["e"] == "E1" and t["x"] == "X1"])
+    h = kennzahlen([t for t in alle if t["k"] == "E1+X1"])
     if h:
         z.append(f"Heute (E1+X1): Ø {h['schnitt']:+.2f} R ({h['n']} Trades)")
     z.append(f"Ganzer Bericht: {BERICHT}")
     return "\n".join(z)
+
+
+def kombinationen():
+    k = [(f"{e}+{x}", e, x, dict(STD_PARAM)) for e in EINSTIEGE for x in AUSSTIEGE]
+    for x in ("X3", "X4", "X5"):
+        for slm in (1.5, 2.0, 2.5):
+            for tr in (2.5, 3.0, 3.5):
+                for em in (200, 100):
+                    k.append((f"G-{x}-{slm}-{tr}-{em}", "E2", x, {"sl": slm, "trail": tr, "ema": em}))
+    return k
 
 
 def main():
@@ -506,6 +578,9 @@ def main():
     ap.add_argument("--maerkte", default="")
     ap.add_argument("--neu", action="store_true")
     ap.add_argument("--telegram", action="store_true")
+    ap.add_argument("--swap", type=float, default=0.02, help="Übernachtkosten in %% des Positionswerts je Tag")
+    ap.add_argument("--risiko", type=float, default=0.5, help="Risiko je Trade in %% des Depots")
+    ap.add_argument("--depot", type=float, default=2000.0)
     ap.add_argument("--env", default=os.path.join(HIER, ".env"))
     a = ap.parse_args()
     env_laden(a.env)
@@ -514,6 +589,7 @@ def main():
     maerkte = [m.strip().upper() for m in (a.maerkte or os.getenv("TRADING_ASSETS", "")).split(",") if m.strip()]
     maerkte = [m for m in maerkte if m in MARKET_CONFIG] or list(MARKET_CONFIG)
     cap = Capital()
+    kombis = kombinationen()
     alle = []
     for n, sym in enumerate(maerkte, 1):
         epic = MARKET_CONFIG[sym]["epic"]
@@ -525,16 +601,17 @@ def main():
         except Exception as e:
             print(f"[{n}/{len(maerkte)}] {sym}: Fehler {e}")
             continue
-        ts = markt_testen(sym, tag, k4)
+        ts = markt_testen(sym, tag, k4, kombis, a.swap)
         alle += ts
-        von = k4[0]["t"][:10] if k4 else "-"
-        print(f"[{n}/{len(maerkte)}] {sym:<12} Tage {len(tag):>4} | 4h-Kerzen {len(k4):>5} ab {von} | Trades {len(ts)}")
+        print(f"[{n}/{len(maerkte)}] {sym:<12} Tage {len(tag):>4} | 4h-Kerzen {len(k4):>5} ab "
+              f"{k4[0]['t'][:10] if k4 else '-'} | Trades {len(ts)}")
     if not alle:
         print("Keine Trades - zu wenige Kursdaten?")
         return
-    zeiten = sorted(t["t"] for t in alle)
+    zeiten = sorted(t["t"] for t in alle if "+" in t["k"])
     teilung = zeiten[int(len(zeiten) * 0.6)]
-    text, gut = bericht(alle, teilung, maerkte, a.tage)
+    risiko_eur = a.depot * a.risiko / 100
+    text, gut = bericht(alle, teilung, maerkte, a, risiko_eur)
     with open(BERICHT, "w", encoding="utf-8") as f:
         f.write(text + "\n")
     print()
@@ -544,7 +621,7 @@ def main():
         if tok and chat:
             import requests
             requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
-                          data={"chat_id": chat, "text": kurzfassung(gut, alle)}, timeout=15)
+                          data={"chat_id": chat, "text": kurzfassung(gut, alle, risiko_eur, a)}, timeout=15)
 
 
 if __name__ == "__main__":
