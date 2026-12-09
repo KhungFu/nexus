@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v16.4"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v17.0"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -6540,7 +6540,10 @@ def get_account_info(h):
         if not acc_req.get('accounts'):
             logging.error("Hesap listesi bos - Capital.com session hatasi")
             return None
-        acc = acc_req['accounts'][0]
+        _accs = acc_req['accounts']
+        # v17: das fest eingestellte Konto nehmen (vorher immer das erste der Liste)
+        acc = next((a for a in _accs if CAPITAL_ACCOUNT_ID and str(a.get("accountId")) == str(CAPITAL_ACCOUNT_ID)), None) \
+            or next((a for a in _accs if a.get("preferred")), _accs[0])
         return {
             "nakit": acc['balance'].get('balance', 0),
             "toplam": acc['balance'].get('deposit', 0),
@@ -7349,6 +7352,8 @@ def update_trailing_sl(h):
         aktive_deals = {px["position"]["dealId"] for px in pozisyonlar}
 
         for epic, positions in epic_groups.items():
+            if trend_position(epic):
+                continue        # v17: Trend-Positionen verwaltet trend_lauf (kein Mirror-TP, Trailing, Stop-Leiter)
             try:
                 direction  = positions[0]["position"]["direction"]
                 instrument = positions[0]["market"].get("instrumentName", epic)
@@ -9363,6 +9368,9 @@ def execute_nexus_trade(analysis, erlaubte_signale=None):
     matches = re.findall(pattern, analysis)
 
     if not matches: return None
+    if trend_aktiv():
+        logging.info(f"Trend-Modus: alter Ablauf eroeffnet nichts ({len(matches)} TRADE-Zeile(n) ignoriert)")
+        return "ℹ️ STRATEGIE=trend: der alte Ablauf eröffnet und schließt nichts - Einstiege nur nach der Trend-Regel (/trend)"
 
     h = capital_session.get_headers()
     if not h: return "❌ API bağlantı hatası"
@@ -11595,7 +11603,8 @@ def frei_plan(cmd, h):
     raise ValueError(f"unbekannte Aktion {a}")
 
 
-def _manuell_oeffnen(sym, side, units, sl_float, tp_float, current_price, bid, ask, groesse_text, h=None):
+def _manuell_oeffnen(sym, side, units, sl_float, tp_float, current_price, bid, ask, groesse_text, h=None,
+                     quelle="manuell"):
     """Order senden und wie /manuell nachbereiten (Pyramiding-Stufe, Trailing, DB). Rueckgabe Text."""
     cfg = MARKET_CONFIG[sym]
     epic = cfg["epic"]
@@ -11620,7 +11629,7 @@ def _manuell_oeffnen(sym, side, units, sl_float, tp_float, current_price, bid, a
                 return f"❌ Order abgelehnt: {str(cf.json().get('rejectReason', cf.text))[:150]}"
     except Exception:
         pass
-    eigene_deal_merken(h, r, sym, side, "manuell")
+    eigene_deal_merken(h, r, sym, side, quelle)
     set_pyramiding_stufe(epic, 1)
     try:
         trail_state = _load_trailing_state()
@@ -11976,6 +11985,17 @@ def handle_schatten(message):
         _bot_send_raw(MY_CHAT_ID, text)
     except Exception as e:
         _bot_send_raw(MY_CHAT_ID, f"🔍 Schatten: {str(e)[:200]}")
+
+
+@bot.message_handler(commands=CMD('trend'))
+def handle_trend(message):
+    """v17: /trend - Stand der Trend-Strategie (echt und virtuell)."""
+    try:
+        with _trend_lock:
+            text = trend_bericht()
+        _bot_send_raw(MY_CHAT_ID, text)
+    except Exception as e:
+        _bot_send_raw(MY_CHAT_ID, f"📈 Trend: {str(e)[:200]}")
 
 
 @bot.message_handler(func=lambda message: True)
@@ -12751,6 +12771,401 @@ def schatten_lauf(h):
         threading.Thread(target=_alle, args=(ki_faellig,), daemon=True).start()
 
 
+# ============================================================
+# v17 TREND-STRATEGIE (STRATEGIE=trend) - aus dem Backtest (nexus_backtest.py, E2 + X5)
+#   Einstieg: einmal je abgeschlossener Tageskerze. MA 9/26 + ADX>20 + RSI wie bisher, aber nur in
+#             Trendrichtung (Kurs ueber/unter EMA TREND_EMA_LANG und EMA 50 steigt/faellt).
+#   Stop:     TREND_SL_ATR x Tages-ATR beim Broker, kein festes Ziel.
+#   Danach:   alle 5 Minuten nachziehen auf TREND_TRAIL_ATR x ATR hinter dem besten Kurs; ab
+#             TREND_SICHERN_AB_R x R wird mindestens TREND_SICHERN_PCT % des besten Gewinns gesichert.
+#             Stop nur enger, nie weiter. Nach TREND_MAX_TAGE Tagen wird geschlossen.
+#   Groesse:  so, dass ein voller Stop RISIKO_PCT % des Depots kostet.
+#   Nur TREND_MAERKTE werden gehandelt; die anderen TRADING_ASSETS laufen als virtuelle Trades mit
+#   (gleiche Regeln, keine Order) - Bericht /trend.
+#   Der alte Ablauf (Scan/Gremium) eroeffnet in diesem Modus nichts; /manuell und freie Befehle gehen weiter.
+# ============================================================
+import math
+STRATEGIE           = os.getenv("STRATEGIE", "alt").strip().lower()
+TREND_MAERKTE       = [m.strip().upper() for m in os.getenv(
+    "TREND_MAERKTE", "GOLD,SILVER,PLATINUM,PALLADIUM,COPPER,ALUMINUM,ZINC,NICKEL").split(",") if m.strip()]
+TREND_SL_ATR        = _env_zahl("TREND_SL_ATR", 2.5, float)
+TREND_TRAIL_ATR     = _env_zahl("TREND_TRAIL_ATR", 3.0, float)
+TREND_SICHERN_AB_R  = _env_zahl("TREND_SICHERN_AB_R", 1.0, float)
+TREND_SICHERN_PCT   = _env_zahl("TREND_SICHERN_PCT", 50.0, float)
+TREND_EMA_LANG      = _env_zahl("TREND_EMA_LANG", 200, int)
+TREND_MAX_TAGE      = _env_zahl("TREND_MAX_TAGE", 60, int)
+RISIKO_PCT          = _env_zahl("RISIKO_PCT", 0.5, float)
+TREND_VIRTUELL      = os.getenv("TREND_VIRTUELL", "true").strip().lower() not in ("false", "0", "nein", "no", "aus", "off")
+_TREND_DATEI        = os.path.join(BASE_DIR, "nexus_trend.json")
+_trend_lock         = threading.Lock()
+_trend_letzter_lauf = [0.0]
+try:
+    import nexus_backtest as _BT          # dieselben Indikatoren wie im Backtest
+except Exception as _bt_e:
+    _BT = None
+    logging.warning(f"nexus_backtest.py fehlt - Trend-Strategie nicht verfuegbar ({_bt_e})")
+
+
+def trend_aktiv():
+    return STRATEGIE == "trend" and _BT is not None
+
+
+def _trend_laden():
+    try:
+        with open(_TREND_DATEI, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            for k, v in (("positionen", []), ("verlauf", []), ("geprueft", {}), ("letzter_bar", {}),
+                         ("letzter_ausstieg", {}), ("hinweis", {})):
+                d.setdefault(k, v)
+            return d
+    except Exception:
+        pass
+    return {"positionen": [], "verlauf": [], "geprueft": {}, "letzter_bar": {}, "letzter_ausstieg": {}, "hinweis": {}}
+
+
+def _trend_speichern(d):
+    try:
+        d["verlauf"] = d["verlauf"][-500:]
+        tmp = _TREND_DATEI + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _TREND_DATEI)
+    except Exception as e:
+        logging.warning(f"Trend speichern: {e}")
+
+
+def trend_position(epic, richtung=None):
+    """True, wenn eine ECHTE Trend-Position auf diesem epic laeuft (dann fassen Mirror-TP, Trailing,
+    Stop-Leiter und Auto-Exit sie nicht an)."""
+    if STRATEGIE != "trend":
+        return False
+    try:
+        d = _trend_laden()
+    except Exception:
+        return False
+    return any(p["epic"] == epic and not p.get("virtuell") and (richtung is None or p["dir"] == richtung)
+               for p in d["positionen"])
+
+
+def trend_signal(h, epic, heute=None):
+    """Regel E2 auf der letzten ABGESCHLOSSENEN Tageskerze. Rueckgabe (richtung|None, atr_d, bar_datum) oder None."""
+    r = requests.get(f"{CAPITAL_URL}/prices/{epic}", headers=h,
+                     params={"resolution": "DAY", "max": max(300, TREND_EMA_LANG + 80)}, timeout=15)
+    if r.status_code != 200:
+        return None
+    k = [x for x in (_BT._kerze(p) for p in r.json().get("prices", [])) if x]
+    k.sort(key=lambda x: x["t"])
+    heute = heute or datetime.utcnow().strftime("%Y-%m-%d")
+    while k and k[-1]["t"][:10] >= heute:        # laufende Tageskerze weglassen
+        k.pop()
+    if len(k) < 60:
+        return None
+    sig, tatr = _BT.signale(k, TREND_EMA_LANG)
+    return sig["E2"][-1], tatr[-1], k[-1]["t"][:10]
+
+
+def trend_groesse(risiko_eur, dist, fx, min_size):
+    """Einheiten so, dass ein voller Stop risiko_eur kostet (1 Kurspunkt je Einheit = 1 in Kurswaehrung)."""
+    if dist <= 0 or risiko_eur <= 0:
+        return 0.0
+    roh = risiko_eur * fx / dist
+    if min_size >= 1:
+        units = math.floor(roh)
+    else:
+        stellen = max(0, len(f"{min_size:.10f}".rstrip("0").split(".")[1]))
+        units = math.floor(roh * 10 ** stellen) / 10 ** stellen
+    if units < min_size:
+        # Mindestgroesse nur nehmen, wenn das Risiko damit hoechstens 1,5-fach wird
+        return float(min_size) if min_size * dist / fx <= risiko_eur * 1.5 else 0.0
+    return float(units)
+
+
+def trend_ziel_stop(p, kurs_best):
+    """Neuer Stop nach X5: Abstand TREND_TRAIL_ATR x ATR hinter dem besten Kurs, ab +TREND_SICHERN_AB_R R
+    mindestens TREND_SICHERN_PCT % des besten Gewinns. Nur enger."""
+    vz = 1 if p["dir"] == "BUY" else -1
+    ziele = [kurs_best - vz * TREND_TRAIL_ATR * p["atr"]]
+    gewinn = vz * (kurs_best - p["entry"])
+    if gewinn >= TREND_SICHERN_AB_R * p["R"]:
+        ziele.append(p["entry"] + vz * TREND_SICHERN_PCT / 100.0 * gewinn)
+    neu = p["sl"]
+    for z in ziele:
+        if vz * (z - neu) > 0:
+            neu = z
+    return neu
+
+
+def _trend_fx(h, epic):
+    if epic.upper().endswith("EUR"):
+        return 1.0
+    try:
+        fx = requests.get(f"{CAPITAL_URL}/markets/EURUSD", headers=h, timeout=5).json()
+        v = float(fx.get("snapshot", {}).get("bid", 0) or 0)
+        return v if v > 0 else 1.08
+    except Exception:
+        return 1.08
+
+
+def _trend_kurs(h, epic, pos_kurse):
+    q = pos_kurse.get(epic)
+    if q:
+        return q
+    try:
+        r = requests.get(f"{CAPITAL_URL}/markets/{epic}", headers=h, timeout=10)
+        if r.status_code == 200:
+            sn = r.json().get("snapshot") or {}
+            b, a = float(sn.get("bid") or 0), float(sn.get("offer") or 0)
+            if b > 0:
+                return (b, a or b)
+    except Exception:
+        pass
+    return None
+
+
+def _trend_abschluss(d, p, kurs_aus, grund, jetzt):
+    vz = 1 if p["dir"] == "BUY" else -1
+    r = vz * (kurs_aus - p["entry"]) / p["R"] if p["R"] else 0.0
+    d["verlauf"].append({"sym": p["sym"], "dir": p["dir"], "virtuell": bool(p.get("virtuell")),
+                         "start": p["start"], "ende": jetzt, "entry": p["entry"], "aus": kurs_aus,
+                         "r": round(r, 3), "grund": grund})
+    d["letzter_ausstieg"][p["sym"]] = jetzt
+    d["positionen"] = [x for x in d["positionen"] if x is not p]
+    return r
+
+
+def trend_einstiege(h, d, positionen, jetzt):
+    """Einmal je UTC-Tag und Markt die Regel pruefen; echte Orders nur fuer TREND_MAERKTE."""
+    heute = datetime.utcnow().strftime("%Y-%m-%d")
+    alle = [s for s in TREND_MAERKTE if s in MARKET_CONFIG]
+    if TREND_VIRTUELL:
+        alle += [s for s in MARKET_CONFIG if s not in alle and not is_crypto(s)]
+    offen_epics = {p["market"]["epic"] for p in positionen}
+    meldungen = []
+    for sym in alle:
+        if d["geprueft"].get(sym) == heute:
+            continue
+        echt = sym in TREND_MAERKTE
+        epic = MARKET_CONFIG[sym]["epic"]
+        try:
+            erg = trend_signal(h, epic, heute)
+        except Exception as e:
+            logging.debug(f"Trend-Signal {sym}: {e}")
+            continue
+        if erg is None:
+            continue
+        d["geprueft"][sym] = heute
+        richtung, atr_d, bar = erg
+        if not richtung or not atr_d or d["letzter_bar"].get(sym) == bar:
+            continue
+        d["letzter_bar"][sym] = bar
+        if any(p["sym"] == sym for p in d["positionen"]):
+            continue
+        if jetzt - float(d["letzter_ausstieg"].get(sym, 0)) < 86400:
+            continue
+        q = _trend_kurs(h, epic, {})
+        if not q:
+            continue
+        bid, ask = q
+        entry = ask if richtung == "BUY" else bid
+        vz = 1 if richtung == "BUY" else -1
+        dist = TREND_SL_ATR * atr_d
+        sl = round(entry - vz * dist, 5)
+        rec = {"sym": sym, "epic": epic, "dir": richtung, "entry": entry, "sl0": sl, "sl": sl, "R": dist,
+               "atr": atr_d, "best": entry, "start": jetzt, "bar": bar, "virtuell": not echt, "gesichert": False}
+        if not echt:
+            d["positionen"].append(rec)
+            logging.info(f"TREND virtuell: {sym} {richtung} @ {entry:g} | Stop {sl:g}")
+            continue
+        # --- echte Order ---
+        if epic in offen_epics:
+            logging.info(f"TREND {sym}: Signal {richtung}, aber schon eine Position offen - uebersprungen")
+            continue
+        if len(positionen) >= MAX_POSITIONEN:
+            meldungen.append(f"⏸️ Trend {sym} {richtung}: {len(positionen)}/{MAX_POSITIONEN} Positionen offen - kein Einstieg")
+            continue
+        gesperrt, grund = check_hard_block(sym, richtung)
+        if gesperrt:
+            meldungen.append(f"⛔ Trend {sym} {richtung}: gesperrt ({grund[:60]})")
+            continue
+        acc = get_account_info(h) or {}
+        depot = float(acc.get("toplam", 0) or 0)
+        if depot <= 0:
+            continue
+        dd_halt, dd_grund = check_depot_dd(depot)
+        if dd_halt:
+            meldungen.append(f"⛔ Trend {sym}: {dd_grund}")
+            continue
+        fx = _trend_fx(h, epic)
+        risiko_eur = depot * RISIKO_PCT / 100
+        units = trend_groesse(risiko_eur, dist, fx, MARKET_CONFIG[sym].get("min_size", 0.01))
+        if units <= 0:
+            if d["hinweis"].get(sym) != heute:
+                d["hinweis"][sym] = heute
+                meldungen.append(f"ℹ️ Trend {sym} {richtung}: Mindestgröße wäre mehr als 1,5 × das Risiko "
+                                 f"({RISIKO_PCT:g} % = {risiko_eur:.2f} €) - kein Einstieg")
+            continue
+        if units * entry / fx > depot * 0.5:
+            meldungen.append(f"⛔ Trend {sym}: Positionswert über 50 % des Depots - kein Einstieg")
+            continue
+        text = _manuell_oeffnen(sym, richtung, units, sl, None, entry, bid, ask, "Trend-Regel", h=h, quelle="trend")
+        if text.startswith("✅"):
+            rec["units"] = units
+            d["positionen"].append(rec)
+            meldungen.append(f"📈 TREND-EINSTIEG {sym} {richtung}\nGröße {units:g} @ ≈ {entry:g}\n"
+                             f"Stop {sl:g} ({TREND_SL_ATR:g} × Tagesspanne {atr_d:.4g}) | kein festes Ziel\n"
+                             f"Risiko ≈ {units * dist / fx:.2f} € ({RISIKO_PCT:g} % des Depots)\n"
+                             f"Regel: MA 9/26 + ADX + RSI in Trendrichtung (EMA {TREND_EMA_LANG}), Kerze vom {bar}")
+            positionen = positionen + [{"market": {"epic": epic}}]
+            offen_epics.add(epic)
+        else:
+            meldungen.append(f"❌ Trend {sym} {richtung}: {text[:200]}")
+    return meldungen
+
+
+def trend_verwalten(h, d, positionen, jetzt):
+    """Stops nachziehen (echt: beim Broker), Ende erkennen, virtuelle Trades abrechnen."""
+    meldungen = []
+    pos_kurse = {}
+    for p in positionen:
+        try:
+            pos_kurse[p["market"]["epic"]] = (float(p["market"].get("bid") or 0), float(p["market"].get("offer") or 0))
+        except Exception:
+            pass
+    for p in list(d["positionen"]):
+        vz = 1 if p["dir"] == "BUY" else -1
+        deals = [x for x in positionen if x["market"]["epic"] == p["epic"] and x["position"]["direction"] == p["dir"]]
+        if not p.get("virtuell"):
+            if not deals:
+                # erst nach 3 Laeufen ohne Position (15 Min) als geschlossen werten - ein leerer Abruf
+                # (Netz, API) darf keinen Trade beenden
+                p["fehlt"] = p.get("fehlt", 0) + 1
+                if not p.get("bestaetigt"):
+                    if jetzt - p["start"] > 3600:
+                        d["positionen"] = [x for x in d["positionen"] if x is not p]
+                        meldungen.append(f"⚠️ Trend {p['sym']}: Position nach der Order nie gefunden - Eintrag entfernt")
+                    continue
+                if p["fehlt"] < 3:
+                    continue
+                # Position ist zu (Stop beim Broker, von Hand oder Schwarzer Schwan) - Ergebnis zum letzten Stop geschaetzt
+                r = _trend_abschluss(d, p, p["sl"], "geschlossen (Stop geschätzt)", jetzt)
+                meldungen.append(f"🏁 Trend {p['sym']} {p['dir']} beendet: ≈ {r:+.2f} R (zum letzten Stop geschätzt)")
+                continue
+            p["fehlt"] = 0
+            if not p.get("bestaetigt"):
+                try:
+                    lvl = float(deals[0]["position"].get("level") or p["entry"])
+                    p["entry"], p["best"], p["R"], p["bestaetigt"] = lvl, lvl, abs(lvl - p["sl"]) or p["R"], True
+                except Exception:
+                    pass
+        q = _trend_kurs(h, p["epic"], pos_kurse)
+        if not q:
+            continue
+        kurs = q[0] if p["dir"] == "BUY" else (q[1] or q[0])        # Ausstiegsseite
+        # Stop erreicht? (echt erledigt der Broker; virtuell rechnen wir hier ab)
+        if vz * (kurs - p["sl"]) <= 0:
+            if p.get("virtuell"):
+                _trend_abschluss(d, p, p["sl"], "Stop", jetzt)
+            continue
+        if jetzt - p["start"] > TREND_MAX_TAGE * 86400:
+            if p.get("virtuell"):
+                _trend_abschluss(d, p, kurs, f"nach {TREND_MAX_TAGE} Tagen", jetzt)
+            else:
+                ok = all(requests.delete(f"{CAPITAL_URL}/positions/{x['position']['dealId']}", headers=h,
+                                         timeout=10).status_code in (200, 204) for x in deals) if konto_vor_order() else False
+                if ok:
+                    r = _trend_abschluss(d, p, kurs, f"nach {TREND_MAX_TAGE} Tagen", jetzt)
+                    meldungen.append(f"⌛ Trend {p['sym']} nach {TREND_MAX_TAGE} Tagen geschlossen: ≈ {r:+.2f} R")
+            continue
+        if vz * (kurs - p["best"]) > 0:
+            p["best"] = kurs
+        neu = trend_ziel_stop(p, p["best"])
+        if vz * (neu - p["sl"]) < 0.05 * p["atr"]:
+            continue                                     # zu kleine Aenderung - Broker nicht belasten
+        if vz * (kurs - neu) <= 0:
+            # Kurs ist schon hinter dem neuen Stop: laut Regel aussteigen
+            if p.get("virtuell"):
+                _trend_abschluss(d, p, kurs, "Gewinn gesichert", jetzt)
+            elif konto_vor_order():
+                ok = all(requests.delete(f"{CAPITAL_URL}/positions/{x['position']['dealId']}", headers=h,
+                                         timeout=10).status_code in (200, 204) for x in deals)
+                if ok:
+                    r = _trend_abschluss(d, p, kurs, "Gewinn gesichert (Marktpreis)", jetzt)
+                    meldungen.append(f"🔒 Trend {p['sym']} geschlossen, Gewinn gesichert: ≈ {r:+.2f} R")
+            continue
+        neu = round(neu, 5)
+        if p.get("virtuell"):
+            p["sl"] = neu
+        else:
+            if not konto_vor_order():
+                continue
+            alle_ok = True
+            for x in deals:
+                try:
+                    rr = requests.put(f"{CAPITAL_URL}/positions/{x['position']['dealId']}",
+                                      json=_sl_update_body(x, neu), headers=h, timeout=10)
+                    alle_ok = alle_ok and rr.status_code == 200
+                    if rr.status_code != 200:
+                        logging.warning(f"Trend-Stop {p['sym']}: HTTP {rr.status_code} {rr.text[:120]}")
+                except Exception as e:
+                    alle_ok = False
+                    logging.warning(f"Trend-Stop {p['sym']}: {e}")
+            if not alle_ok:
+                continue
+            logging.info(f"Trend-Stop {p['sym']} {p['dir']}: {p['sl']:g} -> {neu:g} (bester Kurs {p['best']:g})")
+            p["sl"] = neu
+            if not p.get("gesichert") and vz * (neu - p["entry"]) > 0:
+                p["gesichert"] = True
+                meldungen.append(f"🔒 Trend {p['sym']} {p['dir']}: Stop jetzt im Gewinn bei {neu:g} "
+                                 f"(≈ {vz * (neu - p['entry']) / p['R']:+.2f} R gesichert)")
+    return meldungen
+
+
+def trend_lauf(h):
+    """Aus dem Schutz-Thread (alle 5 Minuten)."""
+    if not trend_aktiv():
+        return
+    jetzt = time.time()
+    positionen = get_positions(h) or []
+    with _trend_lock:
+        d = _trend_laden()
+        meldungen = trend_verwalten(h, d, positionen, jetzt)
+        if jetzt - _trend_letzter_lauf[0] >= 1800:          # Einstiege hoechstens alle 30 Minuten pruefen
+            _trend_letzter_lauf[0] = jetzt
+            meldungen += trend_einstiege(h, d, get_positions(h) or [], jetzt)
+        _trend_speichern(d)
+    for m in meldungen:
+        logging.info(m.replace("\n", " | "))
+        try:
+            _bot_send_raw(MY_CHAT_ID, m)
+        except Exception:
+            pass
+
+
+def trend_bericht():
+    d = _trend_laden()
+    z = [f"📈 TREND-STRATEGIE: {'AN' if trend_aktiv() else 'AUS (STRATEGIE=' + STRATEGIE + ')'}",
+         f"Märkte echt: {', '.join(TREND_MAERKTE)}",
+         f"Stop {TREND_SL_ATR:g} × Tagesspanne, Nachziehen {TREND_TRAIL_ATR:g} ×, ab +{TREND_SICHERN_AB_R:g} R "
+         f"{TREND_SICHERN_PCT:g} % gesichert | Risiko {RISIKO_PCT:g} % je Trade", ""]
+    for titel, virt in (("ECHTE POSITIONEN", False), ("VIRTUELL (nur Protokoll)", True)):
+        offen = [p for p in d["positionen"] if bool(p.get("virtuell")) == virt]
+        z.append(f"{titel}: {len(offen)} offen")
+        for p in offen:
+            vz = 1 if p["dir"] == "BUY" else -1
+            z.append(f"  {p['sym']} {p['dir']} @ {p['entry']:g} | Stop {p['sl']:g} | bester Kurs {p['best']:g} "
+                     f"({vz * (p['best'] - p['entry']) / p['R']:+.2f} R) | seit {datetime.fromtimestamp(p['start']):%d.%m.}")
+        fertig = [v for v in d["verlauf"] if bool(v.get("virtuell")) == virt]
+        if fertig:
+            rs = [v["r"] for v in fertig]
+            z.append(f"  abgeschlossen: {len(rs)} | Summe {sum(rs):+.2f} R | Ø {sum(rs) / len(rs):+.2f} R | "
+                     f"{sum(1 for r in rs if r > 0)} im Plus")
+            for v in fertig[-5:]:
+                z.append(f"    {datetime.fromtimestamp(v['ende']):%d.%m.} {v['sym']} {v['dir']}: {v['r']:+.2f} R ({v['grund']})")
+        z.append("")
+    return "\n".join(z).strip()
+
+
 def schutz_loop():
     """
     5-Min koruma thread:
@@ -12777,6 +13192,10 @@ def schutz_loop():
                     schatten_lauf(h)          # v16.2: Schattenmodus (nur Protokoll, handelt nicht)
                 except Exception as _sh_e:
                     logging.warning(f"Schatten: {_sh_e}")
+                try:
+                    trend_lauf(h)             # v17: Trend-Strategie (nur bei STRATEGIE=trend)
+                except Exception as _tr_e:
+                    logging.warning(f"Trend: {_tr_e}")
         except Exception as e:
             logging.error(f"Schutz-Thread hatasi: {e}")
         time.sleep(300)
@@ -12825,8 +13244,8 @@ def exit_monitor_loop():
                 
                 # Symbol aus epic finden
                 sym = next((s for s, c in MARKET_CONFIG.items() if c.get('epic') == epic), None)
-                if not sym:
-                    continue
+                if not sym or trend_position(epic):
+                    continue        # v17: Trend-Positionen schliesst nur ihr eigener Stop
                 
                 # 1. Technischer Signal-Check
                 signal, guc, details = technical_confluence(epic)
@@ -13491,6 +13910,12 @@ Komutlar: /help
     else:
         konfig_uyarilar.append("⚠️ CAPITAL_ACCOUNT_ID fehlt in der .env - NEXUS handelt im Konto, das Capital.com "
                                "gerade aktiv hat (andere Programme mit denselben Zugangsdaten können es umstellen)")
+    if trend_aktiv():
+        konfig_uyarilar.append(f"📈 STRATEGIE=trend: {', '.join(TREND_MAERKTE)} | Stop {TREND_SL_ATR:g}×ATR, "
+                               f"Nachziehen {TREND_TRAIL_ATR:g}×ATR, ab +{TREND_SICHERN_AB_R:g} R {TREND_SICHERN_PCT:g} % "
+                               f"gesichert | Risiko {RISIKO_PCT:g} % | alter Ablauf eröffnet nichts - /trend")
+    elif STRATEGIE == "trend":
+        konfig_uyarilar.append("⚠️ STRATEGIE=trend, aber nexus_backtest.py fehlt - es läuft der alte Ablauf")
     konfig_uyarilar.append(("🔍 Schattenmodus: an" + (f", KI-Frage alle {SCHATTEN_KI_MIN} Min" if SCHATTEN_KI else ", ohne KI")
                             + " - nur Protokoll, Bericht: /schatten") if SCHATTEN_AKTIV else "🔍 Schattenmodus: aus")
     konfig_uyarilar.append(f"📊 KI-Budget: {KI_BUDGET_STUNDE if KI_BUDGET_STUNDE > 0 else 'ohne Grenze'} Aufrufe/Stunde"
