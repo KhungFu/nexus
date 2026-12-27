@@ -8,12 +8,14 @@ Indikatoren kommen aus VeighNa/TA-Lib, also unabhängig von nexus_backtest.py.
 
   1) DEINE TRADES: jeder echte Trend-Trade aus nexus_trend.json, ab deinem Einstieg nach der Regel zu Ende gespielt
   2) DIE REGEL: 2 Jahre je Markt, daneben zur Kontrolle der eigene Rechner (nexus_vergleich.py)
+  3) VEIGHNAS EIGENE REGELN: die 8 mitgelieferten Beispiel-Strategien mit ihren Werkseinstellungen auf unseren Märkten
 
 Braucht Python 3.13 und eine eigene Umgebung (siehe Installationsbefehle), der Bot selbst bleibt unberührt.
   ~/veighna/py/bin/python nexus_veighna.py
 """
 import argparse
 import bisect
+import importlib
 import json
 import os
 import sys
@@ -34,7 +36,7 @@ except ImportError as e:
         sys.exit(f"VeighNa fehlt in dieser Python-Umgebung ({e}). Bitte mit ~/veighna/py/bin/python starten.")
     raise
 
-VERSION = "1.0 (NEXUS v17.0.2)"
+VERSION = "1.1 (NEXUS v17.0.2)"
 BERICHT = os.path.join(BT.HIER, "nexus_veighna_bericht.txt")
 AM_GROESSE = 300                                     # so viele Tageskerzen benutzt auch der Bot
 
@@ -232,6 +234,100 @@ def regel_teil(daten, prm, min_sizes):
     return z, ges, alle
 
 
+# Modul, Klasse, Name, kleinstes Zeitfenster der Strategie in Minuten, größte Position, auch auf Tageskerzen sinnvoll
+EIGENE = [
+    ("double_ma_strategy", "DoubleMaStrategy", "Zwei Durchschnitte 10/20", 1, 1, True),
+    ("turtle_signal_strategy", "TurtleSignalStrategy", "Turtle 20/10", 1, 4, True),
+    ("boll_channel_strategy", "BollChannelStrategy", "Bollinger-Ausbruch", 15, 1, True),
+    ("king_keltner_strategy", "KingKeltnerStrategy", "King Keltner", 5, 1, True),
+    ("atr_rsi_strategy", "AtrRsiStrategy", "ATR + RSI", 1, 1, True),
+    ("multi_timeframe_strategy", "MultiTimeframeStrategy", "Zwei Zeitebenen", 5, 1, True),
+    ("multi_signal_strategy", "MultiSignalStrategy", "RSI + CCI + Schnitt", 1, 3, True),
+    ("dual_thrust_strategy", "DualThrustStrategy", "Dual Thrust (Tageshandel)", 1, 1, False),
+]
+
+
+class KerzenGenerator:
+    """Ersatz für VeighNas BarGenerator: Die Strategien sind für 1-Minuten-Kerzen geschrieben. Hier ist jede Kerze
+    die kleinste Zeiteinheit der Strategie, größere Fenster behalten ihr Verhältnis (5 zu 15 Minuten = 1 zu 3)."""
+    BASIS = 1
+
+    def __init__(self, on_bar, window=0, on_window_bar=None, *a, **k):
+        self.n = max(1, round(window / self.BASIS)) if window else 1
+        self.ziel, self.teile = on_window_bar, []
+
+    def update_tick(self, tick):
+        pass
+
+    def update_bar(self, bar):
+        self.teile.append(bar)
+        if len(self.teile) < self.n:
+            return
+        t, self.teile = self.teile, []
+        self.ziel(BarData(symbol=bar.symbol, exchange=bar.exchange, datetime=t[0].datetime, gateway_name="NEXUS",
+                          open_price=t[0].open_price, high_price=max(x.high_price for x in t),
+                          low_price=min(x.low_price for x in t), close_price=t[-1].close_price))
+
+
+def eigene_strategie(modul, klasse, basis, groesste, bars, prm, einheiten, slippage):
+    """Eine mitgelieferte Strategie mit Werkseinstellungen. Die Positionsgröße wird nur über den Kontraktwert
+    angepasst: volle Position = Einheiten, bei denen 2,5 Tagesspannen das Risiko je Trade kosten."""
+    m = importlib.import_module(f"vnpy_ctastrategy.strategies.{modul}")
+    KerzenGenerator.BASIS = basis
+    alt, m.BarGenerator = m.BarGenerator, KerzenGenerator
+    try:
+        e, meldungen = BacktestingEngine(), []
+        e.output = meldungen.append
+        e.load_bar = lambda *a, **k: []              # keine Datenbank; Anlauf aus den Kerzen selbst
+        e.set_parameters(vt_symbol="X.LOCAL", interval=Interval.HOUR, start=bars[0].datetime, end=bars[-1].datetime,
+                         rate=0, slippage=slippage, size=einheiten / groesste / prm["fx"], pricetick=1e-6,
+                         capital=prm["depot"])
+        e.add_strategy(getattr(m, klasse), {})
+        e.history_data = bars
+        e.run_backtesting()
+    finally:
+        m.BarGenerator = alt
+    fehler = [x for x in meldungen if "Traceback" in x]
+    if fehler:
+        raise RuntimeError(fehler[0])
+    df = e.calculate_result()
+    df["end_pos"] = df["end_pos"] * einheiten / groesste     # für die Übernacht-Kosten in Einheiten umrechnen
+    return e, swap_abziehen(df, prm)
+
+
+def eigene_teil(daten, prm, seit=None):
+    """Alle mitgelieferten Strategien auf 4-Stunden- und Tageskerzen. Rückgabe (Berichtszeilen, Ergebnisse)."""
+    z = [f"  {'Regel':<27} {'Kerzen':<7} {'Orders':>7} {'ohne Kosten':>12} {'Ergebnis':>11} {'je Jahr':>10} "
+         f"{'Rückgang':>9} {'Teil A':>9} {'Teil B':>9}" + (f" {'seit ' + seit[8:10] + '.' + seit[5:7] + '.':>12}" if seit else "")]
+    erg = []
+    for modul, klasse, name, basis, groesste, taeglich in EIGENE:
+        for art in ("4h", "Tag") if taeglich else ("4h",):
+            dfs, orders = [], 0
+            for sym, (tag, k4) in daten.items():
+                start = k4[0]["t"]
+                ks = k4 if art == "4h" else [k for k in tag if k["t"] >= start[:10]]
+                slip = sorted((k["a"][0] - k["b"][0]) / 2 for k in k4)[len(k4) // 2]
+                spannen = sorted(x for x, t in zip(BT.signale(tag, prm["ema_lang"])[1], tag) if x and t["t"] >= start[:10])
+                einheiten = prm["risiko_eur"] * prm["fx"] / (2.5 * spannen[len(spannen) // 2])
+                e, df = eigene_strategie(modul, klasse, basis, groesste, bars_bauen(ks), prm, einheiten, slip)
+                orders += len(e.trades)
+                dfs.append(df)
+            ges, st, jahre = statistik(dfs, prm)
+            n, mitte = ges["net_pnl"], ges.index[int(len(ges) * 0.6)]
+            r = {"name": name, "art": art, "orders": orders, "brutto": (n + ges["slippage"] + ges["swap"]).sum(),
+                 "netto": n.sum(), "jahr": n.sum() / jahre, "dd": st.get("max_ddpercent", 0) or 0,
+                 "a": n[ges.index < mitte].sum(), "b": n[ges.index >= mitte].sum(), "ges": ges}
+            # VeighNa rechnet keine Kennzahlen mehr, sobald das Depot unter null fällt
+            r["dd_text"] = "pleite" if (n.cumsum() + prm["depot"]).min() <= 0 else f"{r['dd']:.0f} %"
+            erg.append(r)
+            z.append(f"  {name:<27} {art:<7} {orders:>7} {r['brutto']:>+10.0f} € {r['netto']:>+9.0f} € {r['jahr']:>+8.1f} € "
+                     f"{r['dd_text']:>9} {r['a']:>+7.0f} € {r['b']:>+7.0f} €"
+                     + (f" {n[ges.index >= datetime.fromisoformat(seit).date()].sum():>+10.2f} €" if seit else ""))
+    z.append("  Werkseinstellungen, aber auf 4-Stunden-/Tageskerzen statt der vorgesehenen Minutenkerzen.")
+    z.append(f"  Unter {len(erg)} Versuchen sieht fast immer einer zufällig gut aus - nur ernst nehmen, wenn Teil A und B im Plus sind.")
+    return z, erg
+
+
 def echte_trades(pfad):
     """Echte (nicht virtuelle) Trend-Trades aus nexus_trend.json."""
     try:
@@ -315,6 +411,7 @@ def main():
     ap.add_argument("--swap", type=float, default=0.02, help="Übernacht-Kosten in %% je Kalendertag (geschätzt)")
     ap.add_argument("--depot", type=float, default=2000.0)
     ap.add_argument("--neu", action="store_true", help="Kerzen neu laden")
+    ap.add_argument("--seit", default="2026-12-09", help="Spalte 'seit' in Teil 3")
     ap.add_argument("--nur-trades", action="store_true")
     ap.add_argument("--kerzen", default="", help="Ordner mit <EPIC>_DAY.json und <EPIC>_HOUR_4.json statt Capital.com")
     ap.add_argument("--env", default=os.path.join(BT.HIER, ".env"))
@@ -362,6 +459,8 @@ def main():
         von, bis = min(k[0]["t"] for _, k in daten.values()), max(k[-1]["t"] for _, k in daten.values())
         z.append(f"2) DIE REGEL von {von[:10]} bis {bis[:10]} (4-Stunden-Kerzen, jeder Markt für sich)")
         z += regel_teil(daten, prm, min_sizes)[0]
+        z += ["", "3) VEIGHNAS EIGENE REGELN mit Werkseinstellungen auf denselben Märkten"]
+        z += eigene_teil(daten, prm, None if a.kerzen else a.seit)[0]
     z += ["", "Übernacht-Kosten geschätzt. Vergangene Ergebnisse sind keine Garantie, keine Anlageempfehlung."]
     text = "\n".join(z)
     with open(BERICHT, "w", encoding="utf-8") as f:
