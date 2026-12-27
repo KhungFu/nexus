@@ -43,3 +43,6 @@ nexus_backtest_bericht.txt
 nexus_vergleich_bericht.txt
 nexus_veighna_bericht.txt
 nexus_schatten.json
+allwetter_stand*.json
+allwetter_verlauf.csv
+allwetter.log
