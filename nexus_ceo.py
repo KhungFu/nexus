@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v17.0.1"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v17.0.2"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -12800,6 +12800,7 @@ TREND_VIRTUELL      = os.getenv("TREND_VIRTUELL", "true").strip().lower() not in
 _TREND_DATEI        = os.path.join(BASE_DIR, "nexus_trend.json")
 _trend_lock         = threading.Lock()
 _trend_letzter_lauf = [0.0]
+_trend_signal_cache = {}
 try:
     import nexus_backtest as _BT          # dieselben Indikatoren wie im Backtest
 except Exception as _bt_e:
@@ -12924,12 +12925,105 @@ def _trend_kurs(h, epic, pos_kurse):
     return None
 
 
+def _trend_markt(h, epic):
+    """(bid, ask, offen) oder None. offen=False, wenn der Markt gerade nicht handelbar ist."""
+    try:
+        r = requests.get(f"{CAPITAL_URL}/markets/{epic}", headers=h, timeout=10)
+        if r.status_code == 200:
+            sn = r.json().get("snapshot") or {}
+            b, a = float(sn.get("bid") or 0), float(sn.get("offer") or 0)
+            return b, (a or b), sn.get("marketStatus", "TRADEABLE") in ("TRADEABLE", "OPEN") and b > 0
+    except Exception:
+        pass
+    return None
+
+
+def _trend_schluss(h, p, bis_ts):
+    """v17.0.2: Echte Schliessung aus der Capital.com-Historie (hoechstens 24 h vor bis_ts).
+    Rueckgabe (kurs, grund, eur|None) oder None. Gesucht wird per dealId, sonst per Markt + Einstiegskurs."""
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    zeitraum = {"from": time.strftime(fmt, time.gmtime(bis_ts - 85000)), "to": time.strftime(fmt, time.gmtime(bis_ts))}
+
+    def lesen(pfad, feld, extra=None):
+        r = requests.get(f"{CAPITAL_URL}{pfad}", headers=h, params=dict(zeitraum, **(extra or {})), timeout=15)
+        return (r.json().get(feld) or []) if r.status_code == 200 else None
+    try:
+        acts = lesen("/history/activity", "activities", {"detailed": "true"})
+    except Exception as e:
+        logging.warning(f"Trend-Historie: {e}")
+        return None
+    if not acts:
+        return None
+    act = _find_close_activity(acts, p.get("deal"), p["dir"]) if p.get("deal") else None
+    if act is None:
+        passend = []
+        for a in acts:
+            det = a.get("details") or {}
+            try:
+                if (a.get("type") == "POSITION" and a.get("epic") == p["epic"] and det.get("direction") != p["dir"]
+                        and str(a.get("status", "")).upper() != "REJECTED"
+                        and abs(float(det["openPrice"]) - p["entry"]) <= abs(p["entry"]) * 0.0002):
+                    passend.append(a)
+            except (KeyError, TypeError, ValueError):
+                continue
+        act = max(passend, key=lambda a: str(a.get("dateUTC") or a.get("date") or ""), default=None)
+    if act is None:
+        return None
+    try:
+        kurs = float(act["details"]["level"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    grund = {"SL": "Stop", "TP": "Ziel", "USER": "von Hand/Bot geschlossen"}.get(str(act.get("source") or "").upper(),
+                                                                               str(act.get("source") or "?"))
+    eur = None
+    try:
+        betrag, _w, gebucht = _close_ergebnis(act, lesen("/history/transactions", "transactions") or [], set())
+        eur = betrag if gebucht else None
+    except Exception:
+        pass
+    return kurs, grund, eur
+
+
+def trend_verlauf_reparieren(h, d):
+    """v17.0.2: Aeltere Eintraege, die nur mit dem Stop-Kurs geschaetzt wurden, mit dem echten Schlusskurs
+    nachtragen (hoechstens 3 je Lauf). Rueckgabe Meldung oder None."""
+    offen = [v for v in d["verlauf"] if not v.get("virtuell") and not v.get("echt")
+             and "geschätzt" in str(v.get("grund", "")) and int(v.get("versuche", 0)) < 12]
+    if not offen:
+        return None
+    for v in offen[:3]:
+        vz = 1 if v["dir"] == "BUY" else -1
+        try:
+            R = vz * (v["aus"] - v["entry"]) / v["r"]
+        except ZeroDivisionError:
+            v["versuche"] = 12
+            continue
+        epic = (MARKET_CONFIG.get(v["sym"]) or {}).get("epic", v["sym"])
+        erg = _trend_schluss(h, {"epic": epic, "dir": v["dir"], "entry": v["entry"], "deal": v.get("deal")}, v["ende"] + 300)
+        if not erg or R <= 0:
+            v["versuche"] = int(v.get("versuche", 0)) + 1
+            continue
+        kurs, grund, eur = erg
+        v.update({"aus": kurs, "r": round(vz * (kurs - v["entry"]) / R, 3), "grund": grund, "echt": True})
+        if eur is not None:
+            v["eur"] = eur
+        d["repariert"] = int(d.get("repariert", 0)) + 1
+    rest = [v for v in d["verlauf"] if not v.get("virtuell") and not v.get("echt")
+            and "geschätzt" in str(v.get("grund", "")) and int(v.get("versuche", 0)) < 12]
+    if rest or not d.get("repariert"):
+        return None
+    n = d.pop("repariert")
+    echt = [v for v in d["verlauf"] if v.get("echt")]
+    return (f"🔧 Trend: {n} abgeschlossene Trades mit dem echten Schlusskurs nachgetragen. "
+            f"Summe jetzt {sum(v['r'] for v in echt):+.2f} R - Einzelheiten: /trend")
+
+
 def _trend_abschluss(d, p, kurs_aus, grund, jetzt):
     vz = 1 if p["dir"] == "BUY" else -1
     r = vz * (kurs_aus - p["entry"]) / p["R"] if p["R"] else 0.0
     d["verlauf"].append({"sym": p["sym"], "dir": p["dir"], "virtuell": bool(p.get("virtuell")),
                          "start": p["start"], "ende": jetzt, "entry": p["entry"], "aus": kurs_aus,
-                         "r": round(r, 3), "grund": grund})
+                         "r": round(r, 3), "grund": grund, "deal": p.get("deal")})
     d["letzter_ausstieg"][p["sym"]] = jetzt
     d["positionen"] = [x for x in d["positionen"] if x is not p]
     return r
@@ -12948,26 +13042,34 @@ def trend_einstiege(h, d, positionen, jetzt):
             continue
         echt = sym in TREND_MAERKTE
         epic = MARKET_CONFIG[sym]["epic"]
-        try:
-            erg = trend_signal(h, epic, heute)
-        except Exception as e:
-            logging.debug(f"Trend-Signal {sym}: {e}")
-            continue
+        erg = _trend_signal_cache.get((sym, heute))      # v17.0.2: solange der Markt zu ist, nicht neu laden
         if erg is None:
-            continue
-        d["geprueft"][sym] = heute
+            try:
+                erg = trend_signal(h, epic, heute)
+            except Exception as e:
+                logging.debug(f"Trend-Signal {sym}: {e}")
+                continue
+            if erg is None:
+                continue
+            for alt in [k for k in _trend_signal_cache if k[1] != heute]:
+                _trend_signal_cache.pop(alt, None)
+            _trend_signal_cache[(sym, heute)] = erg
         richtung, atr_d, bar = erg
         if not richtung or not atr_d or d["letzter_bar"].get(sym) == bar:
+            d["geprueft"][sym] = heute
             continue
+        # v17.0.2: Markt noch zu (Zink/Aluminium oeffnen erst 01:02 UTC, Feiertag, Wochenende)?
+        # Dann nicht als geprueft abhaken, sondern beim naechsten Lauf (30 Min) wieder versuchen.
+        q = _trend_markt(h, epic)
+        if not q or not q[2]:
+            continue
+        d["geprueft"][sym] = heute
         d["letzter_bar"][sym] = bar
         if any(p["sym"] == sym for p in d["positionen"]):
             continue
         if jetzt - float(d["letzter_ausstieg"].get(sym, 0)) < 86400:
             continue
-        q = _trend_kurs(h, epic, {})
-        if not q:
-            continue
-        bid, ask = q
+        bid, ask = q[0], q[1]
         entry = ask if richtung == "BUY" else bid
         vz = 1 if richtung == "BUY" else -1
         dist = TREND_SL_ATR * atr_d
@@ -13019,6 +13121,12 @@ def trend_einstiege(h, d, positionen, jetzt):
                              f"Regel: MA 9/26 + ADX + RSI in Trendrichtung (EMA {TREND_EMA_LANG}), Kerze vom {bar}")
             positionen = positionen + [{"market": {"epic": epic}}]
             offen_epics.add(epic)
+        elif "closed" in text.lower():
+            d["geprueft"].pop(sym, None)                 # v17.0.2: spaeter am Tag nochmal versuchen
+            d["letzter_bar"].pop(sym, None)
+            if d["hinweis"].get(sym) != heute:
+                d["hinweis"][sym] = heute
+                meldungen.append(f"⏳ Trend {sym} {richtung}: Markt noch geschlossen - ich versuche es alle 30 Minuten wieder")
         else:
             meldungen.append(f"❌ Trend {sym} {richtung}: {text[:200]}")
     return meldungen
@@ -13048,11 +13156,24 @@ def trend_verwalten(h, d, positionen, jetzt):
                     continue
                 if p["fehlt"] < 3:
                     continue
-                # Position ist zu (Stop beim Broker, von Hand oder Schwarzer Schwan) - Ergebnis zum letzten Stop geschaetzt
+                # v17.0.2: Position ist zu - echten Schlusskurs aus der Historie holen (bis zu 1 h lang versuchen)
+                erg = _trend_schluss(h, p, jetzt)
+                if erg:
+                    kurs_zu, grund_zu, eur_zu = erg
+                    r = _trend_abschluss(d, p, kurs_zu, grund_zu, jetzt)
+                    d["verlauf"][-1]["echt"] = True
+                    if eur_zu is not None:
+                        d["verlauf"][-1]["eur"] = eur_zu
+                    meldungen.append(f"🏁 Trend {p['sym']} {p['dir']} beendet ({grund_zu}): {p['entry']:g} → {kurs_zu:g} = "
+                                     f"{r:+.2f} R" + (f" ({eur_zu:+.2f} €)" if eur_zu is not None else ""))
+                    continue
+                if p["fehlt"] < 12:
+                    continue
                 r = _trend_abschluss(d, p, p["sl"], "geschlossen (Stop geschätzt)", jetzt)
                 meldungen.append(f"🏁 Trend {p['sym']} {p['dir']} beendet: ≈ {r:+.2f} R (zum letzten Stop geschätzt)")
                 continue
             p["fehlt"] = 0
+            p["deal"] = deals[0]["position"].get("dealId") or p.get("deal")
             if not p.get("bestaetigt"):
                 try:
                     lvl = float(deals[0]["position"].get("level") or p["entry"])
@@ -13131,6 +13252,12 @@ def trend_lauf(h):
     with _trend_lock:
         d = _trend_laden()
         meldungen = trend_verwalten(h, d, positionen, jetzt)
+        try:
+            _rep = trend_verlauf_reparieren(h, d)
+            if _rep:
+                meldungen.append(_rep)
+        except Exception as e:
+            logging.warning(f"Trend-Verlauf: {e}")
         if jetzt - _trend_letzter_lauf[0] >= 1800:          # Einstiege hoechstens alle 30 Minuten pruefen
             _trend_letzter_lauf[0] = jetzt
             meldungen += trend_einstiege(h, d, get_positions(h) or [], jetzt)
@@ -13186,10 +13313,12 @@ def trend_bericht(h=None):
         fertig = [v for v in d["verlauf"] if bool(v.get("virtuell")) == virt]
         if fertig:
             rs = [v["r"] for v in fertig]
-            z.append(f"  abgeschlossen: {len(rs)} | Summe {sum(rs):+.2f} R | Ø {sum(rs) / len(rs):+.2f} R | "
-                     f"{sum(1 for r in rs if r > 0)} im Plus")
+            eur = [v["eur"] for v in fertig if v.get("eur") is not None]
+            z.append(f"  abgeschlossen: {len(rs)} | Summe {sum(rs):+.2f} R" + (f" ({sum(eur):+.2f} €)" if eur else "")
+                     + f" | Ø {sum(rs) / len(rs):+.2f} R | {sum(1 for r in rs if r > 0)} im Plus")
             for v in fertig[-5:]:
-                z.append(f"    {datetime.fromtimestamp(v['ende']):%d.%m.} {v['sym']} {v['dir']}: {v['r']:+.2f} R ({v['grund']})")
+                z.append(f"    {datetime.fromtimestamp(v['ende']):%d.%m.} {v['sym']} {v['dir']}: {v['r']:+.2f} R"
+                         + (f" / {v['eur']:+.2f} €" if v.get("eur") is not None else "") + f" ({v['grund']})")
         z.append("")
     return "\n".join(z).strip()
 
