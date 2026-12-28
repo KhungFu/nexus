@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v17.1.0"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v17.2.0"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -12007,6 +12007,16 @@ def handle_trend(message):
         _bot_send_raw(MY_CHAT_ID, f"📈 Trend: {str(e)[:200]}")
 
 
+@bot.message_handler(commands=CMD('stimmen'))
+def handle_stimmen(message):
+    """v17.2: /stimmen - Abstimmung je Markt (nur lesend)."""
+    try:
+        h = capital_session.get_headers()
+        _bot_send_raw(MY_CHAT_ID, stimmen_bericht(h)[:4000] if h else "❌ API Verbindung fehlgeschlagen")
+    except Exception as e:
+        _bot_send_raw(MY_CHAT_ID, f"🗳️ Stimmen: {str(e)[:200]}")
+
+
 @bot.message_handler(commands=CMD('gebuehren'))
 def handle_gebuehren(message):
     """v17.0.3: /gebuehren [Tage] - Hebel, Saetze und gebuchte Uebernachtgebuehren (nur lesend)."""
@@ -12836,8 +12846,168 @@ SMA_STOP_ATR        = _env_zahl("SMA_STOP_ATR", 3.0, float)
 _sma_stand_cache    = {}
 
 
+# v17.2 STRATEGIE=stimmen: mehrere einfache Regeln stimmen ab (Sandbox 28.12.2026, 14 Rohstoffe).
+# Kauf, wenn auf der letzten abgeschlossenen Tageskerze NEU mindestens STIMMEN_NOETIG der STIMMEN_REGELN
+# zustimmen; Verkauf, wenn es wieder weniger sind, oder am festen Stop STIMMEN_STOP_ATR x ATR.
+# Groesse: Depot / Zahl der STIMMEN_MAERKTE, ohne Hebel. SHORT_REGEL=nexus schaltet fuer SHORT_MAERKTE
+# die NEXUS-Short-Regel dazu (im Test ueber lange Zeit ohne Gewinn, deshalb Standard: aus).
+STIMMEN_NAMEN = {"sma10_30": "SMA 10/30", "ema10_20": "EMA 10/20", "sma50_200": "SMA 50/200", "sma200": "Kurs > SMA 200",
+                 "momentum12m": "12-Monats-Trend", "macd": "MACD", "rsi50": "RSI 14 > 50", "bollinger": "Bollinger-Ausbruch",
+                 "donchian20": "Donchian 20", "stochastik": "Stochastik"}
+
+
+def _env_liste(name, std):
+    return [x.strip() for x in (os.getenv(name) or std).split(",") if x.strip()]
+
+
+_STIMMEN_EINGABE    = [x.lower() for x in _env_liste("STIMMEN_REGELN", "sma50_200,sma200,momentum12m,macd")]
+STIMMEN_REGELN      = list(dict.fromkeys(x for x in _STIMMEN_EINGABE if x in STIMMEN_NAMEN))
+STIMMEN_UNBEKANNT   = [x for x in _STIMMEN_EINGABE if x not in STIMMEN_NAMEN]
+STIMMEN_NOETIG      = max(1, _env_zahl("STIMMEN_NOETIG", 3, int))
+STIMMEN_STOP_ATR    = _env_zahl("STIMMEN_STOP_ATR", 3.0, float)
+# Hybrid: NEXUS_MAERKTE laufen wie bisher nach der NEXUS-Regel (Kauf und Short, nachziehender Stop),
+# STIMMEN_MAERKTE nach der Abstimmung. "keine" = Liste leer.
+NEXUS_MAERKTE       = [x.upper() for x in _env_liste("NEXUS_MAERKTE", "GOLD,SILVER,PLATINUM,PALLADIUM,COPPER")
+                       if x.upper() != "KEINE"]
+STIMMEN_MAERKTE     = [x.upper() for x in _env_liste("STIMMEN_MAERKTE",
+    "OIL_CRUDE,NATURAL_GAS,HEATING_OIL,GASOLINE,CORN,COTTON,WHEAT,SOYBEANS,COFFEE,SUGAR,COCOA")
+    if x.upper() != "KEINE" and x.upper() not in NEXUS_MAERKTE]
+STIMMEN_MAX_POSITIONEN = _env_zahl("STIMMEN_MAX_POSITIONEN", 16, int)
+SHORT_REGEL         = os.getenv("SHORT_REGEL", "aus").strip().lower()
+SHORT_MAERKTE       = [x.upper() for x in _env_liste("SHORT_MAERKTE", "keine") if x.upper() != "KEINE"]
+_stimmen_cache      = {}
+
+
+def _ewm(werte, alpha):
+    aus, e = [], None
+    for v in werte:
+        e = v if e is None else e + alpha * (v - e)
+        aus.append(e)
+    return aus
+
+
+def stimmen_zustaende(k):
+    """Je Regel: True/False (stimmt fuer Kauf) auf der letzten Kerze, None = zu wenig Daten."""
+    c = [(x["b"][3] + x["a"][3]) / 2 for x in k]
+    n = len(c)
+    def sma(laenge, w=c):
+        return sum(w[-laenge:]) / laenge if len(w) >= laenge else None
+    z = {name: None for name in STIMMEN_NAMEN}
+    if n >= 30:
+        z["sma10_30"] = sma(10) > sma(30)
+        z["ema10_20"] = _ewm(c, 2 / 11)[-1] > _ewm(c, 2 / 21)[-1]
+        e12, e26 = _ewm(c, 2 / 13), _ewm(c, 2 / 27)
+    if n >= 60:
+        macd = [a - b for a, b in zip(e12, e26)][25:]
+        z["macd"] = macd[-1] > _ewm(macd, 2 / 10)[-1]
+        d = [c[i] - c[i - 1] for i in range(1, n)]
+        z["rsi50"] = _ewm([max(x, 0) for x in d], 1 / 14)[-1] > _ewm([max(-x, 0) for x in d], 1 / 14)[-1]
+        an_bb = an_dc = False
+        for i in range(20, n):
+            f = c[i - 19:i + 1]
+            m = sum(f) / 20
+            sd = (sum((x - m) ** 2 for x in f) / 19) ** 0.5
+            an_bb = True if c[i] > m + 2 * sd else False if c[i] < m else an_bb
+            an_dc = True if c[i] > max(c[i - 20:i]) else False if c[i] < min(c[i - 10:i]) else an_dc
+        z["bollinger"], z["donchian20"] = an_bb, an_dc
+        kk = []
+        for i in range(n - 5, n):
+            lo, hi = min(c[i - 13:i + 1]), max(c[i - 13:i + 1])
+            kk.append(100 * (c[i] - lo) / (hi - lo) if hi > lo else 50.0)
+        glatt = [sum(kk[i - 2:i + 1]) / 3 for i in range(2, 5)]
+        z["stochastik"] = glatt[-1] > sum(glatt) / 3
+    if n >= 200:
+        z["sma200"] = c[-1] > sma(200)
+        z["sma50_200"] = sma(50) > sma(200)
+    # 12 Monate nach Datum (Capital liefert je nach Markt auch Wochenendkerzen)
+    vor = (datetime.strptime(k[-1]["t"][:10], "%Y-%m-%d") - timedelta(days=365)).strftime("%Y-%m-%d")
+    alt = [i for i, x in enumerate(k) if x["t"][:10] <= vor]
+    if alt:
+        z["momentum12m"] = c[-1] > c[alt[-1]]
+    return z
+
+
+def stimmen_stand(h, epic, heute=None):
+    """(Zustaende letzte Kerze, Zustaende vorletzte Kerze, ATR, Datum) oder None. Je Tag einmal geladen."""
+    heute = heute or datetime.utcnow().strftime("%Y-%m-%d")
+    if (epic, heute) in _stimmen_cache:
+        return _stimmen_cache[(epic, heute)]
+    k = _tageskerzen(h, epic, heute, anzahl=500)
+    if not k or len(k) < 61:
+        return None
+    erg = (stimmen_zustaende(k), stimmen_zustaende(k[:-1]), _BT.signale(k, TREND_EMA_LANG)[1][-1], k[-1]["t"][:10])
+    for alt in [x for x in _stimmen_cache if x[1] != heute]:
+        _stimmen_cache.pop(alt, None)
+    _stimmen_cache[(epic, heute)] = erg
+    return erg
+
+
+def stimmen_zahl(zustand, regeln):
+    """Anzahl Ja-Stimmen oder None, wenn eine der Regeln mangels Daten nicht rechnen kann."""
+    werte = [zustand.get(r) for r in regeln]
+    return None if not werte or None in werte else sum(1 for v in werte if v)
+
+
+def stimmen_signal(h, sym, epic, heute=None):
+    """Wie trend_signal: BUY (Abstimmung neu erfuellt) oder, wenn zugeschaltet, SELL nach der NEXUS-Regel."""
+    if sym in NEXUS_MAERKTE:
+        return trend_signal(h, epic, heute)
+    st = stimmen_stand(h, epic, heute) if sym in STIMMEN_MAERKTE else None
+    kauf = False
+    if st:
+        jetzt, davor = stimmen_zahl(st[0], STIMMEN_REGELN), stimmen_zahl(st[1], STIMMEN_REGELN)
+        kauf = jetzt is not None and davor is not None and jetzt >= STIMMEN_NOETIG > davor
+    if kauf:
+        return "BUY", st[2], st[3]
+    if SHORT_REGEL == "nexus" and sym in SHORT_MAERKTE:
+        erg = trend_signal(h, epic, heute)
+        if erg is None:
+            return None
+        return ("SELL" if erg[0] == "SELL" else None), erg[1], erg[2]
+    if st:
+        return None, st[2], st[3]
+    return None
+
+
+def stimmen_echte_maerkte():
+    alle = NEXUS_MAERKTE + STIMMEN_MAERKTE + (SHORT_MAERKTE if SHORT_REGEL == "nexus" else [])
+    return list(dict.fromkeys(alle))
+
+
+def stimmen_kurz():
+    return (f"NEXUS-Regel für {', '.join(NEXUS_MAERKTE) or '-'} | Stimmen: {STIMMEN_NOETIG} aus {len(STIMMEN_REGELN)} "
+            f"({', '.join(STIMMEN_NAMEN[r] for r in STIMMEN_REGELN)}) für {len(STIMMEN_MAERKTE)} Märkte, nur Kauf, "
+            f"Stop {STIMMEN_STOP_ATR:g} x Tagesspanne | Anteil je Markt: Depot / {len(stimmen_echte_maerkte())}"
+            + (f" | zusätzlich Short: {', '.join(SHORT_MAERKTE)}" if SHORT_REGEL == "nexus" and SHORT_MAERKTE else ""))
+
+
+def stimmen_bericht(h):
+    """/stimmen - wer stimmt gerade wofuer (nur lesend)."""
+    z = ["🗳️ STIMMEN" + ("" if STRATEGIE == "stimmen" else f" (nicht aktiv, STRATEGIE={STRATEGIE})"), stimmen_kurz(),
+         "Reihenfolge: " + ", ".join(STIMMEN_NAMEN[r] for r in STIMMEN_REGELN), ""]
+    for sym in STIMMEN_MAERKTE:
+        if sym not in MARKET_CONFIG:
+            z.append(f"{sym}: unbekannter Markt")
+            continue
+        try:
+            st = stimmen_stand(h, MARKET_CONFIG[sym]["epic"])
+        except Exception as e:
+            logging.debug(f"Stimmen {sym}: {e}")
+            st = None
+        n = stimmen_zahl(st[0], STIMMEN_REGELN) if st else None
+        if n is None:
+            z.append(f"{sym}: zu wenig Kursdaten")
+            continue
+        davor = stimmen_zahl(st[1], STIMMEN_REGELN)
+        lage = "NEU erfüllt" if n >= STIMMEN_NOETIG and davor is not None and davor < STIMMEN_NOETIG else \
+            "erfüllt (nicht neu)" if n >= STIMMEN_NOETIG else "nicht erfüllt"
+        z.append(f"{sym} {''.join('✅' if st[0][r] else '❌' for r in STIMMEN_REGELN)} {n}/{len(STIMMEN_REGELN)} {lage}")
+    z += ["", "Gekauft wird nur bei „NEU erfüllt“."]
+    return "\n".join(z)
+
+
 def trend_aktiv():
-    return STRATEGIE in ("trend", "sma") and _BT is not None
+    return STRATEGIE in ("trend", "sma", "stimmen") and _BT is not None
 
 
 def _trend_laden():
@@ -12868,7 +13038,7 @@ def _trend_speichern(d):
 def trend_position(epic, richtung=None):
     """True, wenn eine ECHTE Trend-Position auf diesem epic laeuft (dann fassen Mirror-TP, Trailing,
     Stop-Leiter und Auto-Exit sie nicht an)."""
-    if STRATEGIE not in ("trend", "sma"):
+    if STRATEGIE not in ("trend", "sma", "stimmen"):
         return False
     try:
         d = _trend_laden()
@@ -12878,10 +13048,10 @@ def trend_position(epic, richtung=None):
                for p in d["positionen"])
 
 
-def _tageskerzen(h, epic, heute=None):
+def _tageskerzen(h, epic, heute=None, anzahl=None):
     """Abgeschlossene Tageskerzen (mindestens 60) oder None."""
     r = requests.get(f"{CAPITAL_URL}/prices/{epic}", headers=h,
-                     params={"resolution": "DAY", "max": max(300, TREND_EMA_LANG + 80)}, timeout=15)
+                     params={"resolution": "DAY", "max": anzahl or max(300, TREND_EMA_LANG + 80)}, timeout=15)
     if r.status_code != 200:
         return None
     k = [x for x in (_BT._kerze(p) for p in r.json().get("prices", [])) if x]
@@ -13098,20 +13268,25 @@ def _trend_abschluss(d, p, kurs_aus, grund, jetzt):
 def trend_einstiege(h, d, positionen, jetzt):
     """Einmal je UTC-Tag und Markt die Regel pruefen; echte Orders nur fuer TREND_MAERKTE."""
     heute = datetime.utcnow().strftime("%Y-%m-%d")
-    alle = [s for s in TREND_MAERKTE if s in MARKET_CONFIG]
-    if TREND_VIRTUELL:
+    stimmen = STRATEGIE == "stimmen"
+    maerkte = stimmen_echte_maerkte() if stimmen else TREND_MAERKTE
+    alle = [s for s in maerkte if s in MARKET_CONFIG]
+    if TREND_VIRTUELL and not stimmen:
         alle += [s for s in MARKET_CONFIG if s not in alle and not is_crypto(s)]
     offen_epics = {p["market"]["epic"] for p in positionen}
     meldungen = []
     for sym in alle:
         if d["geprueft"].get(sym) == heute:
             continue
-        echt = sym in TREND_MAERKTE
+        echt = sym in maerkte
         epic = MARKET_CONFIG[sym]["epic"]
         erg = _trend_signal_cache.get((sym, heute))      # v17.0.2: solange der Markt zu ist, nicht neu laden
         if erg is None:
             try:
-                erg = (sma_signal if STRATEGIE == "sma" else trend_signal)(h, epic, heute)
+                if stimmen:
+                    erg = stimmen_signal(h, sym, epic, heute)
+                else:
+                    erg = (sma_signal if STRATEGIE == "sma" else trend_signal)(h, epic, heute)
             except Exception as e:
                 logging.debug(f"Trend-Signal {sym}: {e}")
                 continue
@@ -13131,6 +13306,8 @@ def trend_einstiege(h, d, positionen, jetzt):
             continue
         d["geprueft"][sym] = heute
         d["letzter_bar"][sym] = bar
+        if stimmen:      # alte virtuelle Protokoll-Trades duerfen keinen echten Einstieg blockieren
+            d["positionen"] = [p for p in d["positionen"] if not (p["sym"] == sym and p.get("virtuell"))]
         if any(p["sym"] == sym for p in d["positionen"]):
             continue
         if jetzt - float(d["letzter_ausstieg"].get(sym, 0)) < 86400:
@@ -13138,12 +13315,15 @@ def trend_einstiege(h, d, positionen, jetzt):
         bid, ask = q[0], q[1]
         entry = ask if richtung == "BUY" else bid
         vz = 1 if richtung == "BUY" else -1
-        dist = (SMA_STOP_ATR if STRATEGIE == "sma" else TREND_SL_ATR) * atr_d
+        kauf_stimmen = stimmen and richtung == "BUY" and sym not in NEXUS_MAERKTE
+        dist = (STIMMEN_STOP_ATR if kauf_stimmen else SMA_STOP_ATR if STRATEGIE == "sma" else TREND_SL_ATR) * atr_d
         sl = round(entry - vz * dist, 5)
         rec = {"sym": sym, "epic": epic, "dir": richtung, "entry": entry, "sl0": sl, "sl": sl, "R": dist,
                "atr": atr_d, "best": entry, "start": jetzt, "bar": bar, "virtuell": not echt, "gesichert": False}
         if STRATEGIE == "sma":
             rec["regel"] = "sma"
+        if kauf_stimmen:
+            rec.update(regel="stimmen", regeln=list(STIMMEN_REGELN), noetig=STIMMEN_NOETIG)
         if not echt:
             d["positionen"].append(rec)
             logging.info(f"TREND virtuell: {sym} {richtung} @ {entry:g} | Stop {sl:g}")
@@ -13152,8 +13332,9 @@ def trend_einstiege(h, d, positionen, jetzt):
         if epic in offen_epics:
             logging.info(f"TREND {sym}: Signal {richtung}, aber schon eine Position offen - uebersprungen")
             continue
-        if len(positionen) >= MAX_POSITIONEN:
-            meldungen.append(f"⏸️ Trend {sym} {richtung}: {len(positionen)}/{MAX_POSITIONEN} Positionen offen - kein Einstieg")
+        hoechstens = STIMMEN_MAX_POSITIONEN if stimmen else MAX_POSITIONEN
+        if len(positionen) >= hoechstens:
+            meldungen.append(f"⏸️ Trend {sym} {richtung}: {len(positionen)}/{hoechstens} Positionen offen - kein Einstieg")
             continue
         gesperrt, grund = check_hard_block(sym, richtung)
         if gesperrt:
@@ -13170,16 +13351,16 @@ def trend_einstiege(h, d, positionen, jetzt):
         fx = _trend_fx(h, epic)
         risiko_eur = depot * RISIKO_PCT / 100
         min_size = MARKET_CONFIG[sym].get("min_size", 0.01)
-        if STRATEGIE == "sma":
+        if STRATEGIE == "sma" or stimmen:
             # gleicher Anteil je Markt: trend_groesse mit dist = Kurs ergibt Positionswert = Anteil
-            anteil = depot / max(len(TREND_MAERKTE), 1)
+            anteil = depot / max(len(stimmen_echte_maerkte() if stimmen else TREND_MAERKTE), 1)
             units = trend_groesse(anteil, entry, fx, min_size)
         else:
             units = trend_groesse(risiko_eur, dist, fx, min_size)
         if units <= 0:
             if d["hinweis"].get(sym) != heute:
                 d["hinweis"][sym] = heute
-                grenze = (f"Anteil je Markt ({anteil:.2f} €)" if STRATEGIE == "sma"
+                grenze = (f"Anteil je Markt ({anteil:.2f} €)" if STRATEGIE == "sma" or stimmen
                           else f"Risiko ({RISIKO_PCT:g} % = {risiko_eur:.2f} €)")
                 meldungen.append(f"ℹ️ Trend {sym} {richtung}: Mindestgröße wäre mehr als 1,5 × {grenze} - kein Einstieg")
             continue
@@ -13190,6 +13371,15 @@ def trend_einstiege(h, d, positionen, jetzt):
         if text.startswith("✅"):
             rec["units"] = units
             d["positionen"].append(rec)
+            if stimmen:
+                regel_txt = (f"Stimmen: {STIMMEN_NOETIG} aus {len(STIMMEN_REGELN)} neu erfüllt | Ausstieg, wenn weniger"
+                             if kauf_stimmen else "Regel: NEXUS mit nachziehendem Stop")
+                meldungen.append(f"🗳️ STIMMEN-EINSTIEG {sym} {richtung}\nGröße {units:g} @ ≈ {entry:g} "
+                                 f"(≈ {units * entry / fx:.0f} €)\nStop {sl:g}\n"
+                                 f"Risiko bis zum Stop ≈ {units * dist / fx:.2f} €\n{regel_txt} | Kerze vom {bar}")
+                positionen = positionen + [{"market": {"epic": epic}}]
+                offen_epics.add(epic)
+                continue
             if STRATEGIE == "sma":
                 meldungen.append(f"📈 SMA-EINSTIEG {sym} {richtung}\nGröße {units:g} @ ≈ {entry:g} "
                                  f"(≈ {units * entry / fx:.0f} €)\nNotfall-Stop {sl:g} ({SMA_STOP_ATR:g} × Tagesspanne)\n"
@@ -13272,18 +13462,27 @@ def trend_verwalten(h, d, positionen, jetzt):
             if p.get("virtuell"):
                 _trend_abschluss(d, p, p["sl"], "Stop", jetzt)
             continue
-        if p.get("regel") == "sma":                      # v17.1: fester Stop, Ausstieg am Durchschnittswechsel
+        if p.get("regel") in ("sma", "stimmen"):         # fester Stop, Ausstieg wenn die Regel nicht mehr gilt
             if vz * (kurs - p["best"]) > 0:
                 p["best"] = kurs
+            sma_regel = p["regel"] == "sma"
             try:
-                st = sma_stand(h, p["epic"])
+                st = (sma_stand if sma_regel else stimmen_stand)(h, p["epic"])
             except Exception as e:
-                logging.debug(f"SMA {p['sym']}: {e}")
+                logging.debug(f"Regel {p['sym']}: {e}")
                 continue
-            if not st or not st[1] or st[3] <= p["bar"]:
+            if not st or st[3] <= p["bar"]:
                 continue
+            if sma_regel:
+                raus = st[1]
+            else:
+                n = stimmen_zahl(st[0], p.get("regeln") or STIMMEN_REGELN)
+                raus = n is not None and n < p.get("noetig", STIMMEN_NOETIG)
+            if not raus:
+                continue
+            grund = "SMA-Wechsel" if sma_regel else "Stimmen-Ausstieg"
             if p.get("virtuell"):
-                _trend_abschluss(d, p, kurs, "SMA-Wechsel", jetzt)
+                _trend_abschluss(d, p, kurs, grund, jetzt)
                 continue
             m = _trend_markt(h, p["epic"])
             if not m or not m[2] or not konto_vor_order():    # Markt zu: naechster Lauf
@@ -13291,8 +13490,9 @@ def trend_verwalten(h, d, positionen, jetzt):
             ok = all(requests.delete(f"{CAPITAL_URL}/positions/{x['position']['dealId']}", headers=h,
                                      timeout=10).status_code in (200, 204) for x in deals)
             if ok:
-                r = _trend_abschluss(d, p, kurs, "SMA-Wechsel", jetzt)
-                meldungen.append(f"🔁 SMA {p['sym']} geschlossen (SMA {SMA_KURZ} <= SMA {SMA_LANG}): ≈ {r:+.2f} R")
+                r = _trend_abschluss(d, p, kurs, grund, jetzt)
+                meldungen.append(f"🔁 SMA {p['sym']} geschlossen (SMA {SMA_KURZ} <= SMA {SMA_LANG}): ≈ {r:+.2f} R" if sma_regel
+                                 else f"🗳️ {p['sym']} geschlossen (nicht mehr genug Stimmen): ≈ {r:+.2f} R")
             continue
         if jetzt - p["start"] > TREND_MAX_TAGE * 86400:
             if p.get("virtuell"):
@@ -13387,7 +13587,8 @@ def trend_bericht(h=None):
         except Exception:
             positionen = []
     z = [f"📈 TREND-STRATEGIE: {'AN' if trend_aktiv() else 'AUS (STRATEGIE=' + STRATEGIE + ')'}",
-         f"Märkte echt: {', '.join(TREND_MAERKTE)}",
+         f"Märkte echt: {', '.join(stimmen_echte_maerkte() if STRATEGIE == 'stimmen' else TREND_MAERKTE)}",
+         ("Regel " + stimmen_kurz() + " | Details: /stimmen") if STRATEGIE == "stimmen" else
          (f"Regel SMA {SMA_KURZ}/{SMA_LANG}, nur Kauf | Notfall-Stop {SMA_STOP_ATR:g} × Tagesspanne | "
           f"Anteil je Markt: Depot / {len(TREND_MAERKTE)}") if STRATEGIE == "sma" else
          (f"Stop {TREND_SL_ATR:g} × Tagesspanne, Nachziehen {TREND_TRAIL_ATR:g} ×, ab +{TREND_SICHERN_AB_R:g} R "
@@ -14335,7 +14536,13 @@ Komutlar: /help
     else:
         konfig_uyarilar.append("⚠️ CAPITAL_ACCOUNT_ID fehlt in der .env - NEXUS handelt im Konto, das Capital.com "
                                "gerade aktiv hat (andere Programme mit denselben Zugangsdaten können es umstellen)")
-    if trend_aktiv() and STRATEGIE == "sma":
+    if trend_aktiv() and STRATEGIE == "stimmen":
+        konfig_uyarilar.append(f"🗳️ STRATEGIE=stimmen: {stimmen_kurz()} | "
+                               f"alter Ablauf eröffnet nichts - /stimmen, /trend")
+        if STIMMEN_UNBEKANNT or STIMMEN_NOETIG > len(STIMMEN_REGELN):
+            konfig_uyarilar.append(f"⚠️ STIMMEN_REGELN/NOETIG prüfen: unbekannt {STIMMEN_UNBEKANNT or '-'}, "
+                                   f"{STIMMEN_NOETIG} nötig bei {len(STIMMEN_REGELN)} Regeln")
+    elif trend_aktiv() and STRATEGIE == "sma":
         konfig_uyarilar.append(f"📈 STRATEGIE=sma: {', '.join(TREND_MAERKTE)} | SMA {SMA_KURZ}/{SMA_LANG}, nur Kauf | "
                                f"Notfall-Stop {SMA_STOP_ATR:g}×ATR | Depot / {len(TREND_MAERKTE)} je Markt | "
                                f"alter Ablauf eröffnet nichts - /trend")
@@ -14343,7 +14550,7 @@ Komutlar: /help
         konfig_uyarilar.append(f"📈 STRATEGIE=trend: {', '.join(TREND_MAERKTE)} | Stop {TREND_SL_ATR:g}×ATR, "
                                f"Nachziehen {TREND_TRAIL_ATR:g}×ATR, ab +{TREND_SICHERN_AB_R:g} R {TREND_SICHERN_PCT:g} % "
                                f"gesichert | Risiko {RISIKO_PCT:g} % | alter Ablauf eröffnet nichts - /trend")
-    elif STRATEGIE in ("trend", "sma"):
+    elif STRATEGIE in ("trend", "sma", "stimmen"):
         konfig_uyarilar.append(f"⚠️ STRATEGIE={STRATEGIE}, aber nexus_backtest.py fehlt - es läuft der alte Ablauf")
     konfig_uyarilar.append(("🔍 Schattenmodus: an" + (f", KI-Frage alle {SCHATTEN_KI_MIN} Min" if SCHATTEN_KI else ", ohne KI")
                             + " - nur Protokoll, Bericht: /schatten") if SCHATTEN_AKTIV else "🔍 Schattenmodus: aus")
