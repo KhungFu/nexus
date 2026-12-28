@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v17.2.0"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v17.3.0"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -12017,6 +12017,15 @@ def handle_stimmen(message):
         _bot_send_raw(MY_CHAT_ID, f"🗳️ Stimmen: {str(e)[:200]}")
 
 
+@bot.message_handler(commands=CMD('tagebuch'))
+def handle_tagebuch(message):
+    """v17.3: /tagebuch - Regeln gegen KI und Bilanz je Grund (nur lesend)."""
+    try:
+        _bot_send_raw(MY_CHAT_ID, ki_bericht(capital_session.get_headers())[:4000])
+    except Exception as e:
+        _bot_send_raw(MY_CHAT_ID, f"🧠 Tagebuch: {str(e)[:200]}")
+
+
 @bot.message_handler(commands=CMD('gebuehren'))
 def handle_gebuehren(message):
     """v17.0.3: /gebuehren [Tage] - Hebel, Saetze und gebuchte Uebernachtgebuehren (nur lesend)."""
@@ -13045,7 +13054,7 @@ def trend_position(epic, richtung=None):
     except Exception:
         return False
     return any(p["epic"] == epic and not p.get("virtuell") and (richtung is None or p["dir"] == richtung)
-               for p in d["positionen"])
+               for p in d["positionen"]) or (ki_aktiv() and epic in ki_epics())
 
 
 def _tageskerzen(h, epic, heute=None, anzahl=None):
@@ -13259,7 +13268,7 @@ def _trend_abschluss(d, p, kurs_aus, grund, jetzt):
     r = vz * (kurs_aus - p["entry"]) / p["R"] if p["R"] else 0.0
     d["verlauf"].append({"sym": p["sym"], "dir": p["dir"], "virtuell": bool(p.get("virtuell")),
                          "start": p["start"], "ende": jetzt, "entry": p["entry"], "aus": kurs_aus,
-                         "r": round(r, 3), "grund": grund, "deal": p.get("deal")})
+                         "r": round(r, 3), "grund": grund, "deal": p.get("deal"), "units": p.get("units")})
     d["letzter_ausstieg"][p["sym"]] = jetzt
     d["positionen"] = [x for x in d["positionen"] if x is not p]
     return r
@@ -13333,8 +13342,9 @@ def trend_einstiege(h, d, positionen, jetzt):
             logging.info(f"TREND {sym}: Signal {richtung}, aber schon eine Position offen - uebersprungen")
             continue
         hoechstens = STIMMEN_MAX_POSITIONEN if stimmen else MAX_POSITIONEN
-        if len(positionen) >= hoechstens:
-            meldungen.append(f"⏸️ Trend {sym} {richtung}: {len(positionen)}/{hoechstens} Positionen offen - kein Einstieg")
+        belegt = len(positionen) - (sum(1 for x in positionen if x["market"]["epic"] in ki_epics()) if ki_aktiv() else 0)
+        if belegt >= hoechstens:
+            meldungen.append(f"⏸️ Trend {sym} {richtung}: {belegt}/{hoechstens} Positionen offen - kein Einstieg")
             continue
         gesperrt, grund = check_hard_block(sym, richtung)
         if gesperrt:
@@ -13353,7 +13363,7 @@ def trend_einstiege(h, d, positionen, jetzt):
         min_size = MARKET_CONFIG[sym].get("min_size", 0.01)
         if STRATEGIE == "sma" or stimmen:
             # gleicher Anteil je Markt: trend_groesse mit dist = Kurs ergibt Positionswert = Anteil
-            anteil = depot / max(len(stimmen_echte_maerkte() if stimmen else TREND_MAERKTE), 1)
+            anteil = depot * regel_budget_faktor() / max(len(stimmen_echte_maerkte() if stimmen else TREND_MAERKTE), 1)
             units = trend_groesse(anteil, entry, fx, min_size)
         else:
             units = trend_groesse(risiko_eur, dist, fx, min_size)
@@ -13573,6 +13583,8 @@ def trend_lauf(h):
             _bot_send_raw(MY_CHAT_ID, m)
         except Exception:
             pass
+    if ki_aktiv():      # v17.3: eigener Thread, eine langsame KI haelt die Stops nicht auf
+        threading.Thread(target=ki_lauf, args=(h,), daemon=True).start()
 
 
 def trend_bericht(h=None):
@@ -13629,6 +13641,406 @@ def trend_bericht(h=None):
                          + (f" / {v['eur']:+.2f} €" if v.get("eur") is not None else "") + f" ({v['grund']})")
         z.append("")
     return "\n".join(z).strip()
+
+
+# ============================================================
+# v17.3 KI-TAGEBUCH: eigenes KI-Budget neben den Regeln (nur STRATEGIE=stimmen).
+# Die KI waehlt einmal am Werktag Trades und nennt je Trade eine Grund-Kategorie. Das Ergebnis wird
+# gemerkt. Nach KI_PAUSE_NACH Verlusten in Folge mit demselben Grund (je Gruppe Metall/Energie/Agrar)
+# laeuft dieser Grund nur noch virtuell, bis ein virtueller Trade wieder gewinnt.
+# ============================================================
+KI_TAGEBUCH       = os.getenv("KI_TAGEBUCH", "aus").strip().lower() in ("ein", "true", "1", "ja", "on", "an")
+KI_ANTEIL         = min(90.0, max(0.0, _env_zahl("KI_ANTEIL", 50.0, float)))
+KI_MAX_POSITIONEN = max(1, _env_zahl("KI_MAX_POSITIONEN", 5, int))
+KI_HALTEDAUER     = max(1, _env_zahl("KI_HALTEDAUER_TAGE", 14, int))
+KI_STOP_ATR       = _env_zahl("KI_STOP_ATR", 3.0, float)
+KI_PAUSE_NACH     = max(1, _env_zahl("KI_PAUSE_NACH", 3, int))
+KI_SHORT          = os.getenv("KI_SHORT", "ja").strip().lower() in ("ein", "true", "1", "ja", "on", "an")
+KI_STUNDE_UTC     = _env_zahl("KI_STUNDE_UTC", 8, int)
+_KI_DATEI         = os.path.join(BASE_DIR, "nexus_ki_tagebuch.json")
+_ki_lock          = threading.Lock()
+KI_GRUENDE = ("WETTER", "ANGEBOT", "LAGER", "NACHFRAGE", "GEOPOLITIK", "MAKRO", "COT", "SAISON", "TREND", "SONSTIGES")
+_KI_ENERGIE = ("OIL_CRUDE", "OIL_BRENT", "NATURALGAS", "NATURAL_GAS", "HEATING_OIL", "GASOLINE", "OIL", "BRENT")
+_KI_METALL = ("GOLD", "SILVER", "PLATINUM", "PALLADIUM", "COPPER", "ALUMINUM", "ZINC", "NICKEL", "LEAD")
+
+
+def ki_aktiv():
+    return KI_TAGEBUCH and STRATEGIE == "stimmen" and _BT is not None
+
+
+def ki_gruppe(sym):
+    return "Metall" if sym in _KI_METALL else "Energie" if sym in _KI_ENERGIE else "Agrar"
+
+
+def regel_budget_faktor():
+    """Anteil des Depots, mit dem die festen Regeln rechnen duerfen."""
+    return 1.0 - KI_ANTEIL / 100.0 if ki_aktiv() else 1.0
+
+
+def _ki_laden():
+    d = {}
+    try:
+        with open(_KI_DATEI, encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logging.warning(f"KI-Tagebuch lesen: {e}")
+        raise
+    for k, v in (("positionen", []), ("verlauf", []), ("wuensche", []), ("tag", ""), ("versuche", ["", 0]),
+                 ("start", 0), ("bericht", 0)):
+        d.setdefault(k, v)
+    return d
+
+
+def _ki_speichern(d):
+    try:
+        d["verlauf"] = d["verlauf"][-1000:]
+        tmp = _KI_DATEI + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _KI_DATEI)
+    except Exception as e:
+        logging.warning(f"KI-Tagebuch speichern: {e}")
+
+
+def ki_epics():
+    """Maerkte mit echter KI-Position."""
+    try:
+        return {p["epic"] for p in _ki_laden()["positionen"] if not p.get("virtuell")}
+    except Exception:
+        return set()
+
+
+def ki_serie(verlauf, grund, gruppe):
+    """Verluste in Folge fuer diesen Grund in dieser Gruppe (echt und virtuell)."""
+    n = 0
+    for v in sorted((x for x in verlauf if x["grund"] == grund and x["gruppe"] == gruppe),
+                    key=lambda x: x["ende"], reverse=True):
+        if v["pct"] > 0:
+            break
+        n += 1
+    return n
+
+
+def ki_bilanz_text(d):
+    keys = sorted({(v["grund"], v["gruppe"]) for v in d["verlauf"]})
+    z = []
+    for g, gr in keys:
+        t = [v for v in d["verlauf"] if v["grund"] == g and v["gruppe"] == gr]
+        pause = " -> PAUSE (nur virtuell)" if ki_serie(d["verlauf"], g, gr) >= KI_PAUSE_NACH else ""
+        z.append(f"{g}/{gr}: {len(t)} Trades, {sum(1 for v in t if v['pct'] > 0)} im Plus, "
+                 f"Schnitt {sum(v['pct'] for v in t) / len(t):+.2f} %{pause}")
+    return "\n".join(z) or "noch keine abgeschlossenen Trades"
+
+
+def ki_marktdaten(h, maerkte):
+    """Eine Zeile je Markt aus abgeschlossenen Tageskerzen. Rueckgabe (zeilen, {sym: atr})."""
+    zeilen, atr = [], {}
+    for sym in maerkte:
+        try:
+            epic = MARKET_CONFIG[sym]["epic"]
+            k = _tageskerzen(h, epic)
+            if not k:
+                continue
+            c = [(x["b"][3] + x["a"][3]) / 2 for x in k]
+            a = _BT.signale(k, TREND_EMA_LANG)[1][-1]
+            if not a:
+                continue
+            atr[sym] = a
+            diff = lambda n: (c[-1] / c[-1 - n] - 1) * 100
+            st = stimmen_stand(h, epic)
+            n = stimmen_zahl(st[0], STIMMEN_REGELN) if st else None
+            zeilen.append(f"{sym} ({ki_gruppe(sym)}): {c[-1]:g} | 1T {diff(1):+.1f}% 5T {diff(5):+.1f}% "
+                          f"20T {diff(20):+.1f}% | Tagesspanne {a / c[-1] * 100:.1f}% | Regelstimmen "
+                          f"{'?' if n is None else n}/{len(STIMMEN_REGELN)}")
+        except Exception as e:
+            logging.debug(f"KI-Daten {sym}: {e}")
+    return zeilen, atr
+
+
+def ki_zusatzdaten(maerkte):
+    z = []
+
+    def dazu(titel, fn, n=300):
+        try:
+            x = fn()
+            if x:
+                if isinstance(x, dict):
+                    x = x.get("summary") or x.get("alerts") or x.get("signal") or x
+                z.append(f"{titel}: {str(x)[:n]}")
+        except Exception as e:
+            logging.debug(f"KI-Zusatz {titel}: {e}")
+    dazu("Wetter Agrar (USA)", lambda: get_weather_signal("AGRAR"))
+    dazu("Wetter Energie", lambda: get_weather_signal("ENERGY"))
+    dazu("Wetter weltweit", lambda: get_global_commodity_weather().get("alerts"), 500)
+    dazu("Öl-Lager (EIA)", get_eia_petroleum)
+    dazu("Gas-Lager (EIA)", get_eia_natgas_storage)
+    dazu("COT Gold", lambda: get_cot_positioning("GOLD"), 150)
+    dazu("COT Öl", lambda: get_cot_positioning("OIL"), 150)
+    for sym in maerkte:
+        tag = _G_NEWS_TAG.get(sym, sym if sym in ASSET_KEYWORDS else None)
+        if tag and tag != "GENEL":
+            dazu(f"Nachrichten {sym}", lambda: " / ".join(
+                str(get_news_summary_for_asset(tag, days=3, streng=True, sym=sym)).splitlines()[2:8]), 220)
+    return "\n".join(z)[:4500]
+
+
+def ki_antwort_lesen(text, maerkte):
+    """JSON aus der KI-Antwort; nur gueltige Vorschlaege. None = Antwort unbrauchbar."""
+    m = re.search(r"\{.*\}", text or "", re.DOTALL)
+    if not m or str(text).startswith("⚠️"):
+        return None
+    try:
+        liste = json.loads(m.group(0))["trades"]
+        assert isinstance(liste, list)
+    except Exception:
+        return None
+    gut, gesehen = [], set()
+    for t in liste:
+        try:
+            sym, richtung = str(t["symbol"]).upper().strip(), str(t["richtung"]).upper().strip()
+            grund = str(t.get("grund", "SONSTIGES")).upper().strip()
+        except Exception:
+            continue
+        if sym not in maerkte or sym in gesehen or richtung not in ("BUY", "SELL") or (richtung == "SELL" and not KI_SHORT):
+            continue
+        gesehen.add(sym)
+        gut.append({"sym": sym, "dir": richtung, "grund": grund if grund in KI_GRUENDE else "SONSTIGES",
+                    "text": str(t.get("warum", ""))[:200]})
+    return gut[:KI_MAX_POSITIONEN]
+
+
+def ki_entscheiden(h, d):
+    """Einmal je Werktag die KI fragen. Rueckgabe Meldungen."""
+    jetzt = datetime.utcnow()
+    heute = jetzt.strftime("%Y-%m-%d")
+    if d["tag"] == heute or jetzt.weekday() >= 5 or jetzt.hour < KI_STUNDE_UTC:
+        return []
+    if d["versuche"][0] != heute:
+        d["versuche"] = [heute, 0]
+        d["wuensche"] = []
+    if d["versuche"][1] >= 4 or time.time() - d.get("versuch_ts", 0) < 1800:
+        return []
+    maerkte = [s for s in stimmen_echte_maerkte() if s in MARKET_CONFIG]
+    zeilen, atr = ki_marktdaten(h, maerkte)
+    if not zeilen:
+        return []
+    d["versuche"][1] += 1
+    d["versuch_ts"] = time.time()
+    offen = ", ".join(f"{p['sym']} {p['dir']} ({p['grund']})" for p in d["positionen"]) or "keine"
+    letzte = "\n".join(f"{v['sym']} {v['dir']} {v['grund']}: {v['pct']:+.2f}% - {v['text'][:80]}"
+                       for v in d["verlauf"][-10:]) or "keine"
+    frei = KI_MAX_POSITIONEN - sum(1 for p in d["positionen"] if not p.get("virtuell"))
+    prompt = (f"Datum {heute}. Märkte:\n" + "\n".join(zeilen) + "\n\n" + ki_zusatzdaten(maerkte)
+              + f"\n\nDEINE BISHERIGE BILANZ je Grund:\n{ki_bilanz_text(d)}\n\nLetzte Trades:\n{letzte}\n\n"
+              f"Offen: {offen}. Freie Plätze: {max(frei, 0)}.\n"
+              f"Wähle höchstens {max(frei, 0)} neue Trades für bis zu {KI_HALTEDAUER} Tage "
+              f"({'BUY oder SELL' if KI_SHORT else 'nur BUY'}). Lerne aus der Bilanz: Gründe, die oft verloren haben, "
+              "nur bei deutlich besserer Datenlage. Kein Trade ist eine gute Antwort, wenn nichts klar ist. "
+              "Erfinde keine Daten.\n"
+              f"Antworte NUR mit JSON: {{\"trades\":[{{\"symbol\":\"GOLD\",\"richtung\":\"BUY\",\"grund\":\"einer von "
+              f"{'|'.join(KI_GRUENDE)}\",\"warum\":\"ein kurzer Satz auf Deutsch\"}}]}}")
+    antwort = call_ai(prompt, "Du bist ein vorsichtiger Rohstoff-Händler und lernst aus deinen Fehlern.")
+    vorschlaege = ki_antwort_lesen(antwort, atr)
+    if vorschlaege is None:
+        logging.warning(f"KI-Tagebuch: Antwort unbrauchbar ({str(antwort)[:120]})")
+        return []
+    d["tag"] = heute
+    for v in vorschlaege:
+        v.update(atr=atr[v["sym"]], tag=heute)
+    d["wuensche"] = vorschlaege
+    if not vorschlaege:
+        return ["🧠 KI heute: kein Trade (nichts klar genug)."]
+    return []
+
+
+def ki_einstiege(h, d, positionen, jetzt, trend):
+    """Vorschlaege von heute ausfuehren, sobald der Markt offen ist."""
+    heute = datetime.utcnow().strftime("%Y-%m-%d")
+    meldungen = []
+    for w in list(d["wuensche"]):
+        sym = w["sym"]
+        if w["tag"] != heute or sym not in MARKET_CONFIG:
+            d["wuensche"].remove(w)
+            continue
+        epic = MARKET_CONFIG[sym]["epic"]
+        if any(p["sym"] == sym for p in d["positionen"]):
+            d["wuensche"].remove(w)
+            continue
+        q = _trend_markt(h, epic)
+        if not q or not q[2]:
+            continue
+        bid, ask = q[0], q[1]
+        entry = ask if w["dir"] == "BUY" else bid
+        vz = 1 if w["dir"] == "BUY" else -1
+        dist = KI_STOP_ATR * w["atr"]
+        rec = {"sym": sym, "epic": epic, "dir": w["dir"], "entry": entry, "sl": round(entry - vz * dist, 5),
+               "start": jetzt, "grund": w["grund"], "gruppe": ki_gruppe(sym), "text": w["text"], "virtuell": False}
+        serie = ki_serie(d["verlauf"], rec["grund"], rec["gruppe"])
+        d["wuensche"].remove(w)
+        if serie >= KI_PAUSE_NACH:
+            rec["virtuell"] = True
+            d["positionen"].append(rec)
+            meldungen.append(f"🧠 {sym} {w['dir']} nur virtuell: Grund {rec['grund']}/{rec['gruppe']} hat "
+                             f"{serie}× in Folge verloren.\n{rec['text']}")
+            continue
+        if epic in {p["market"]["epic"] for p in positionen} or any(
+                p["epic"] == epic and not p.get("virtuell") for p in trend["positionen"]):
+            meldungen.append(f"🧠 KI {sym} {w['dir']}: Markt ist schon belegt - kein Einstieg")
+            continue
+        if sum(1 for p in d["positionen"] if not p.get("virtuell")) >= KI_MAX_POSITIONEN:
+            continue
+        gesperrt, grund = check_hard_block(sym, w["dir"])
+        if gesperrt:
+            meldungen.append(f"⛔ KI {sym} {w['dir']}: gesperrt ({grund[:60]})")
+            continue
+        depot = float((get_account_info(h) or {}).get("toplam", 0) or 0)
+        if depot <= 0:
+            continue
+        halt, dd_grund = check_depot_dd(depot)
+        if halt:
+            meldungen.append(f"⛔ KI {sym}: {dd_grund}")
+            continue
+        fx = _trend_fx(h, epic)
+        anteil = depot * KI_ANTEIL / 100.0 / KI_MAX_POSITIONEN
+        units = trend_groesse(anteil, entry, fx, MARKET_CONFIG[sym].get("min_size", 0.01))
+        if units <= 0:
+            meldungen.append(f"ℹ️ KI {sym}: Mindestgröße wäre mehr als 1,5 × Anteil ({anteil:.2f} €) - kein Einstieg")
+            continue
+        text = _manuell_oeffnen(sym, w["dir"], units, rec["sl"], None, entry, bid, ask, "KI-Tagebuch", h=h, quelle="ki")
+        if not text.startswith("✅"):
+            meldungen.append(f"❌ KI {sym} {w['dir']}: {text[:200]}")
+            continue
+        rec["units"] = units
+        d["positionen"].append(rec)
+        positionen = positionen + [{"market": {"epic": epic}}]
+        meldungen.append(f"🧠 KI-EINSTIEG {sym} {w['dir']}\nGröße {units:g} @ ≈ {entry:g} (≈ {units * entry / fx:.0f} €)\n"
+                         f"Stop {rec['sl']:g} | höchstens {KI_HALTEDAUER} Tage\nGrund: {rec['grund']} - {rec['text']}")
+    return meldungen
+
+
+def _ki_abschluss(d, p, kurs, wie, jetzt, eur=None):
+    vz = 1 if p["dir"] == "BUY" else -1
+    pct = vz * (kurs - p["entry"]) / p["entry"] * 100 if p["entry"] else 0.0
+    d["verlauf"].append({"sym": p["sym"], "dir": p["dir"], "virtuell": bool(p.get("virtuell")), "grund": p["grund"],
+                         "gruppe": p["gruppe"], "text": p["text"], "start": p["start"], "ende": jetzt,
+                         "entry": p["entry"], "aus": kurs, "units": p.get("units"), "pct": round(pct, 3),
+                         "eur": eur, "wie": wie})
+    d["positionen"] = [x for x in d["positionen"] if x is not p]
+    return (f"🧠 KI {p['sym']} {p['dir']} {'(virtuell) ' if p.get('virtuell') else ''}beendet ({wie}): {pct:+.2f} %"
+            + (f" ({eur:+.2f} €)" if eur is not None else "") + f" | Grund {p['grund']}")
+
+
+def ki_verwalten(h, d, positionen, jetzt):
+    meldungen = []
+    for p in list(d["positionen"]):
+        vz = 1 if p["dir"] == "BUY" else -1
+        deals = [x for x in positionen if x["market"]["epic"] == p["epic"] and x["position"]["direction"] == p["dir"]]
+        alt = jetzt - p["start"] >= KI_HALTEDAUER * 86400
+        if not p.get("virtuell"):
+            if not deals:                      # erst nach 3 Laeufen als geschlossen werten
+                p["fehlt"] = p.get("fehlt", 0) + 1
+                if p["fehlt"] < 3:
+                    continue
+                erg = _trend_schluss(h, p, jetzt)
+                if erg:
+                    meldungen.append(_ki_abschluss(d, p, erg[0], erg[1], jetzt, erg[2]))
+                elif p["fehlt"] >= 12:
+                    meldungen.append(_ki_abschluss(d, p, p["sl"], "Stop geschätzt", jetzt))
+                continue
+            p["fehlt"] = 0
+            p["deal"] = deals[0]["position"].get("dealId")
+        q = _trend_markt(h, p["epic"])
+        if not q or not q[0]:
+            continue
+        kurs = q[0] if p["dir"] == "BUY" else q[1]
+        if p.get("virtuell"):
+            if vz * (kurs - p["sl"]) <= 0:
+                meldungen.append(_ki_abschluss(d, p, p["sl"], "Stop", jetzt))
+            elif alt and q[2]:
+                meldungen.append(_ki_abschluss(d, p, kurs, f"nach {KI_HALTEDAUER} Tagen", jetzt))
+            continue
+        if not alt or not q[2] or not konto_vor_order():
+            continue
+        upl = sum(float(x["position"].get("upl", 0) or 0) for x in deals)
+        if all(requests.delete(f"{CAPITAL_URL}/positions/{x['position']['dealId']}", headers=h,
+                               timeout=10).status_code in (200, 204) for x in deals):
+            meldungen.append(_ki_abschluss(d, p, kurs, f"nach {KI_HALTEDAUER} Tagen", jetzt, round(upl, 2)))
+    return meldungen
+
+
+def ki_lauf(h):
+    """Eigener Thread, angestossen von trend_lauf (alle 5 Minuten)."""
+    if not ki_aktiv() or not _ki_lock.acquire(blocking=False):
+        return
+    try:
+        jetzt = time.time()
+        d = _ki_laden()
+        if not d["start"]:
+            d["start"] = d["bericht"] = jetzt
+        positionen = get_positions(h) or []
+        meldungen = ki_verwalten(h, d, positionen, jetzt)
+        _ki_speichern(d)
+        meldungen += ki_entscheiden(h, d)
+        if d["wuensche"]:
+            meldungen += ki_einstiege(h, d, get_positions(h) or [], jetzt, _trend_laden())
+        _ki_speichern(d)
+        if jetzt - d["bericht"] >= 14 * 86400:
+            d["bericht"] = jetzt
+            _ki_speichern(d)
+            meldungen.append("📅 14-Tage-Rückblick\n" + ki_bericht(h))
+        for m in meldungen:
+            logging.info(m.replace("\n", " | "))
+            try:
+                _bot_send_raw(MY_CHAT_ID, m[:4000])
+            except Exception:
+                pass
+    except Exception as e:
+        logging.warning(f"KI-Tagebuch: {e}")
+    finally:
+        _ki_lock.release()
+
+
+def ki_bericht(h=None):
+    """Regeln gegen KI seit dem Start des Tagebuchs, plus Bilanz je Grund."""
+    if not ki_aktiv():
+        return "🧠 KI-Tagebuch ist aus (KI_TAGEBUCH=ein und STRATEGIE=stimmen in der .env)."
+    d, t = _ki_laden(), _trend_laden()
+    positionen = (get_positions(h) or []) if h else []
+
+    def offen(liste):
+        epics = {(p["epic"], p["dir"]) for p in liste if not p.get("virtuell")}
+        return len(epics), sum(float(x["position"].get("upl", 0) or 0) for x in positionen
+                               if (x["market"]["epic"], x["position"]["direction"]) in epics)
+
+    def fertig(liste):
+        summe, unbekannt = 0.0, 0
+        for v in liste:
+            if v.get("virtuell") or v["ende"] < d["start"]:
+                continue
+            if v.get("eur") is not None:
+                summe += v["eur"]
+            elif v.get("units"):
+                vz = 1 if v["dir"] == "BUY" else -1
+                summe += vz * (v["aus"] - v["entry"]) * v["units"] / 1.1      # geschaetzt (USD -> EUR)
+            else:
+                unbekannt += 1
+        n = sum(1 for v in liste if not v.get("virtuell") and v["ende"] >= d["start"])
+        return n, summe, unbekannt
+    z = [f"🧠 REGELN {100 - KI_ANTEIL:g} % gegen KI {KI_ANTEIL:g} % (seit "
+         f"{datetime.fromtimestamp(d['start'] or time.time()):%d.%m.%Y})"]
+    for name, quelle, pos in (("Regeln", t["verlauf"], t["positionen"]), ("KI", d["verlauf"], d["positionen"])):
+        n, summe, unbekannt = fertig(quelle)
+        no, upl = offen(pos)
+        z.append(f"{name}: offen {no} ({upl:+.2f} €) | abgeschlossen {n} (≈ {summe:+.2f} €"
+                 + (f", {unbekannt} ohne Betrag" if unbekannt else "") + ")")
+    z.append("")
+    for p in d["positionen"]:
+        z.append(f"  {p['sym']} {p['dir']}{' (virtuell)' if p.get('virtuell') else ''} @ {p['entry']:g} | "
+                 f"{p['grund']}: {p['text'][:80]}")
+    z.append("\nBILANZ JE GRUND:\n" + ki_bilanz_text(d))
+    return "\n".join(z)
 
 
 # ============================================================
@@ -14542,6 +14954,9 @@ Komutlar: /help
         if STIMMEN_UNBEKANNT or STIMMEN_NOETIG > len(STIMMEN_REGELN):
             konfig_uyarilar.append(f"⚠️ STIMMEN_REGELN/NOETIG prüfen: unbekannt {STIMMEN_UNBEKANNT or '-'}, "
                                    f"{STIMMEN_NOETIG} nötig bei {len(STIMMEN_REGELN)} Regeln")
+        if ki_aktiv():
+            konfig_uyarilar.append(f"🧠 KI-Tagebuch: KI {KI_ANTEIL:g} % (bis {KI_MAX_POSITIONEN} Positionen, {KI_HALTEDAUER} Tage), "
+                                   f"Regeln {100 - KI_ANTEIL:g} % - /tagebuch")
     elif trend_aktiv() and STRATEGIE == "sma":
         konfig_uyarilar.append(f"📈 STRATEGIE=sma: {', '.join(TREND_MAERKTE)} | SMA {SMA_KURZ}/{SMA_LANG}, nur Kauf | "
                                f"Notfall-Stop {SMA_STOP_ATR:g}×ATR | Depot / {len(TREND_MAERKTE)} je Markt | "
