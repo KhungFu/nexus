@@ -12865,11 +12865,16 @@ STIMMEN_REGELN      = list(dict.fromkeys(x for x in _STIMMEN_EINGABE if x in STI
 STIMMEN_UNBEKANNT   = [x for x in _STIMMEN_EINGABE if x not in STIMMEN_NAMEN]
 STIMMEN_NOETIG      = max(1, _env_zahl("STIMMEN_NOETIG", 3, int))
 STIMMEN_STOP_ATR    = _env_zahl("STIMMEN_STOP_ATR", 3.0, float)
+# Hybrid: NEXUS_MAERKTE laufen wie bisher nach der NEXUS-Regel (Kauf und Short, nachziehender Stop),
+# STIMMEN_MAERKTE nach der Abstimmung. "keine" = Liste leer.
+NEXUS_MAERKTE       = [x.upper() for x in _env_liste("NEXUS_MAERKTE", "GOLD,SILVER,PLATINUM,PALLADIUM,COPPER")
+                       if x.upper() != "KEINE"]
 STIMMEN_MAERKTE     = [x.upper() for x in _env_liste("STIMMEN_MAERKTE",
-    "GOLD,SILVER,COPPER,OIL_CRUDE,NATURAL_GAS,HEATING_OIL,GASOLINE,CORN,COTTON,WHEAT,SOYBEANS,COFFEE,SUGAR,COCOA")]
-STIMMEN_MAX_POSITIONEN = _env_zahl("STIMMEN_MAX_POSITIONEN", 14, int)
+    "OIL_CRUDE,NATURAL_GAS,HEATING_OIL,GASOLINE,CORN,COTTON,WHEAT,SOYBEANS,COFFEE,SUGAR,COCOA")
+    if x.upper() != "KEINE" and x.upper() not in NEXUS_MAERKTE]
+STIMMEN_MAX_POSITIONEN = _env_zahl("STIMMEN_MAX_POSITIONEN", 16, int)
 SHORT_REGEL         = os.getenv("SHORT_REGEL", "aus").strip().lower()
-SHORT_MAERKTE       = [x.upper() for x in _env_liste("SHORT_MAERKTE", "GOLD,SILVER,COPPER")]
+SHORT_MAERKTE       = [x.upper() for x in _env_liste("SHORT_MAERKTE", "keine") if x.upper() != "KEINE"]
 _stimmen_cache      = {}
 
 
@@ -12945,6 +12950,8 @@ def stimmen_zahl(zustand, regeln):
 
 def stimmen_signal(h, sym, epic, heute=None):
     """Wie trend_signal: BUY (Abstimmung neu erfuellt) oder, wenn zugeschaltet, SELL nach der NEXUS-Regel."""
+    if sym in NEXUS_MAERKTE:
+        return trend_signal(h, epic, heute)
     st = stimmen_stand(h, epic, heute) if sym in STIMMEN_MAERKTE else None
     kauf = False
     if st:
@@ -12963,13 +12970,15 @@ def stimmen_signal(h, sym, epic, heute=None):
 
 
 def stimmen_echte_maerkte():
-    return STIMMEN_MAERKTE + ([m for m in SHORT_MAERKTE if m not in STIMMEN_MAERKTE] if SHORT_REGEL == "nexus" else [])
+    alle = NEXUS_MAERKTE + STIMMEN_MAERKTE + (SHORT_MAERKTE if SHORT_REGEL == "nexus" else [])
+    return list(dict.fromkeys(alle))
 
 
 def stimmen_kurz():
-    return (f"{STIMMEN_NOETIG} aus {len(STIMMEN_REGELN)} ({', '.join(STIMMEN_NAMEN[r] for r in STIMMEN_REGELN)}) | "
-            f"Stop {STIMMEN_STOP_ATR:g} x Tagesspanne | Anteil je Markt: Depot / {len(STIMMEN_MAERKTE)} | Short: "
-            + (f"NEXUS-Regel für {', '.join(SHORT_MAERKTE)}" if SHORT_REGEL == "nexus" else "aus"))
+    return (f"NEXUS-Regel für {', '.join(NEXUS_MAERKTE) or '-'} | Stimmen: {STIMMEN_NOETIG} aus {len(STIMMEN_REGELN)} "
+            f"({', '.join(STIMMEN_NAMEN[r] for r in STIMMEN_REGELN)}) für {len(STIMMEN_MAERKTE)} Märkte, nur Kauf, "
+            f"Stop {STIMMEN_STOP_ATR:g} x Tagesspanne | Anteil je Markt: Depot / {len(stimmen_echte_maerkte())}"
+            + (f" | zusätzlich Short: {', '.join(SHORT_MAERKTE)}" if SHORT_REGEL == "nexus" and SHORT_MAERKTE else ""))
 
 
 def stimmen_bericht(h):
@@ -13306,7 +13315,7 @@ def trend_einstiege(h, d, positionen, jetzt):
         bid, ask = q[0], q[1]
         entry = ask if richtung == "BUY" else bid
         vz = 1 if richtung == "BUY" else -1
-        kauf_stimmen = stimmen and richtung == "BUY"
+        kauf_stimmen = stimmen and richtung == "BUY" and sym not in NEXUS_MAERKTE
         dist = (STIMMEN_STOP_ATR if kauf_stimmen else SMA_STOP_ATR if STRATEGIE == "sma" else TREND_SL_ATR) * atr_d
         sl = round(entry - vz * dist, 5)
         rec = {"sym": sym, "epic": epic, "dir": richtung, "entry": entry, "sl0": sl, "sl": sl, "R": dist,
@@ -13344,7 +13353,7 @@ def trend_einstiege(h, d, positionen, jetzt):
         min_size = MARKET_CONFIG[sym].get("min_size", 0.01)
         if STRATEGIE == "sma" or stimmen:
             # gleicher Anteil je Markt: trend_groesse mit dist = Kurs ergibt Positionswert = Anteil
-            anteil = depot / max(len(STIMMEN_MAERKTE if stimmen else TREND_MAERKTE), 1)
+            anteil = depot / max(len(stimmen_echte_maerkte() if stimmen else TREND_MAERKTE), 1)
             units = trend_groesse(anteil, entry, fx, min_size)
         else:
             units = trend_groesse(risiko_eur, dist, fx, min_size)
@@ -13364,7 +13373,7 @@ def trend_einstiege(h, d, positionen, jetzt):
             d["positionen"].append(rec)
             if stimmen:
                 regel_txt = (f"Stimmen: {STIMMEN_NOETIG} aus {len(STIMMEN_REGELN)} neu erfüllt | Ausstieg, wenn weniger"
-                             if kauf_stimmen else "Regel: NEXUS-Short mit nachziehendem Stop")
+                             if kauf_stimmen else "Regel: NEXUS mit nachziehendem Stop")
                 meldungen.append(f"🗳️ STIMMEN-EINSTIEG {sym} {richtung}\nGröße {units:g} @ ≈ {entry:g} "
                                  f"(≈ {units * entry / fx:.0f} €)\nStop {sl:g}\n"
                                  f"Risiko bis zum Stop ≈ {units * dist / fx:.2f} €\n{regel_txt} | Kerze vom {bar}")
@@ -14528,7 +14537,7 @@ Komutlar: /help
         konfig_uyarilar.append("⚠️ CAPITAL_ACCOUNT_ID fehlt in der .env - NEXUS handelt im Konto, das Capital.com "
                                "gerade aktiv hat (andere Programme mit denselben Zugangsdaten können es umstellen)")
     if trend_aktiv() and STRATEGIE == "stimmen":
-        konfig_uyarilar.append(f"🗳️ STRATEGIE=stimmen: {', '.join(STIMMEN_MAERKTE)} | {stimmen_kurz()} | "
+        konfig_uyarilar.append(f"🗳️ STRATEGIE=stimmen: {stimmen_kurz()} | "
                                f"alter Ablauf eröffnet nichts - /stimmen, /trend")
         if STIMMEN_UNBEKANNT or STIMMEN_NOETIG > len(STIMMEN_REGELN):
             konfig_uyarilar.append(f"⚠️ STIMMEN_REGELN/NOETIG prüfen: unbekannt {STIMMEN_UNBEKANNT or '-'}, "
