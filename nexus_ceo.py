@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v17.0.3"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v17.1.0"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -9370,7 +9370,7 @@ def execute_nexus_trade(analysis, erlaubte_signale=None):
     if not matches: return None
     if trend_aktiv():
         logging.info(f"Trend-Modus: alter Ablauf eroeffnet nichts ({len(matches)} TRADE-Zeile(n) ignoriert)")
-        return "ℹ️ STRATEGIE=trend: der alte Ablauf eröffnet und schließt nichts - Einstiege nur nach der Trend-Regel (/trend)"
+        return f"ℹ️ STRATEGIE={STRATEGIE}: der alte Ablauf eröffnet und schließt nichts - Einstiege nur nach der Regel (/trend)"
 
     h = capital_session.get_headers()
     if not h: return "❌ API bağlantı hatası"
@@ -12827,8 +12827,17 @@ except Exception as _bt_e:
     logging.warning(f"nexus_backtest.py fehlt - Trend-Strategie nicht verfuegbar ({_bt_e})")
 
 
+# v17.1 STRATEGIE=sma: zweite Regel, gleiche Verwaltung. Kauf, wenn SMA 10 die SMA 30 von unten kreuzt
+# (letzte abgeschlossene Tageskerze), Verkauf wenn SMA 10 wieder <= SMA 30. Keine Short-Positionen.
+# Fester Notfall-Stop SMA_STOP_ATR x ATR, kein Nachziehen, keine Zeitgrenze. Groesse: Depot / Zahl der
+# TREND_MAERKTE, ohne Hebel. Jede Position merkt sich ihre Regel und wird nach ihr zu Ende gefuehrt.
+SMA_KURZ, SMA_LANG  = 10, 30
+SMA_STOP_ATR        = _env_zahl("SMA_STOP_ATR", 3.0, float)
+_sma_stand_cache    = {}
+
+
 def trend_aktiv():
-    return STRATEGIE == "trend" and _BT is not None
+    return STRATEGIE in ("trend", "sma") and _BT is not None
 
 
 def _trend_laden():
@@ -12859,7 +12868,7 @@ def _trend_speichern(d):
 def trend_position(epic, richtung=None):
     """True, wenn eine ECHTE Trend-Position auf diesem epic laeuft (dann fassen Mirror-TP, Trailing,
     Stop-Leiter und Auto-Exit sie nicht an)."""
-    if STRATEGIE != "trend":
+    if STRATEGIE not in ("trend", "sma"):
         return False
     try:
         d = _trend_laden()
@@ -12867,6 +12876,44 @@ def trend_position(epic, richtung=None):
         return False
     return any(p["epic"] == epic and not p.get("virtuell") and (richtung is None or p["dir"] == richtung)
                for p in d["positionen"])
+
+
+def _tageskerzen(h, epic, heute=None):
+    """Abgeschlossene Tageskerzen (mindestens 60) oder None."""
+    r = requests.get(f"{CAPITAL_URL}/prices/{epic}", headers=h,
+                     params={"resolution": "DAY", "max": max(300, TREND_EMA_LANG + 80)}, timeout=15)
+    if r.status_code != 200:
+        return None
+    k = [x for x in (_BT._kerze(p) for p in r.json().get("prices", [])) if x]
+    k.sort(key=lambda x: x["t"])
+    heute = heute or datetime.utcnow().strftime("%Y-%m-%d")
+    while k and k[-1]["t"][:10] >= heute:
+        k.pop()
+    return k if len(k) >= 60 else None
+
+
+def sma_stand(h, epic, heute=None):
+    """(frisch nach oben gekreuzt, schnell <= langsam, ATR, Datum der Kerze) oder None. Je Tag einmal geladen."""
+    heute = heute or datetime.utcnow().strftime("%Y-%m-%d")
+    if (epic, heute) in _sma_stand_cache:
+        return _sma_stand_cache[(epic, heute)]
+    k = _tageskerzen(h, epic, heute)
+    if not k:
+        return None
+    c = [(x["b"][3] + x["a"][3]) / 2 for x in k]
+    s, l = _BT.sma(c, SMA_KURZ), _BT.sma(c, SMA_LANG)
+    erg = (s[-1] > l[-1] and s[-2] <= l[-2], s[-1] <= l[-1], _BT.signale(k, TREND_EMA_LANG)[1][-1],
+           k[-1]["t"][:10])
+    for alt in [x for x in _sma_stand_cache if x[1] != heute]:
+        _sma_stand_cache.pop(alt, None)
+    _sma_stand_cache[(epic, heute)] = erg
+    return erg
+
+
+def sma_signal(h, epic, heute=None):
+    """Wie trend_signal, aber fuer STRATEGIE=sma (nur BUY)."""
+    st = sma_stand(h, epic, heute)
+    return None if st is None else ("BUY" if st[0] else None, st[2], st[3])
 
 
 def trend_signal(h, epic, heute=None):
@@ -13064,7 +13111,7 @@ def trend_einstiege(h, d, positionen, jetzt):
         erg = _trend_signal_cache.get((sym, heute))      # v17.0.2: solange der Markt zu ist, nicht neu laden
         if erg is None:
             try:
-                erg = trend_signal(h, epic, heute)
+                erg = (sma_signal if STRATEGIE == "sma" else trend_signal)(h, epic, heute)
             except Exception as e:
                 logging.debug(f"Trend-Signal {sym}: {e}")
                 continue
@@ -13091,10 +13138,12 @@ def trend_einstiege(h, d, positionen, jetzt):
         bid, ask = q[0], q[1]
         entry = ask if richtung == "BUY" else bid
         vz = 1 if richtung == "BUY" else -1
-        dist = TREND_SL_ATR * atr_d
+        dist = (SMA_STOP_ATR if STRATEGIE == "sma" else TREND_SL_ATR) * atr_d
         sl = round(entry - vz * dist, 5)
         rec = {"sym": sym, "epic": epic, "dir": richtung, "entry": entry, "sl0": sl, "sl": sl, "R": dist,
                "atr": atr_d, "best": entry, "start": jetzt, "bar": bar, "virtuell": not echt, "gesichert": False}
+        if STRATEGIE == "sma":
+            rec["regel"] = "sma"
         if not echt:
             d["positionen"].append(rec)
             logging.info(f"TREND virtuell: {sym} {richtung} @ {entry:g} | Stop {sl:g}")
@@ -13120,12 +13169,19 @@ def trend_einstiege(h, d, positionen, jetzt):
             continue
         fx = _trend_fx(h, epic)
         risiko_eur = depot * RISIKO_PCT / 100
-        units = trend_groesse(risiko_eur, dist, fx, MARKET_CONFIG[sym].get("min_size", 0.01))
+        min_size = MARKET_CONFIG[sym].get("min_size", 0.01)
+        if STRATEGIE == "sma":
+            # gleicher Anteil je Markt: trend_groesse mit dist = Kurs ergibt Positionswert = Anteil
+            anteil = depot / max(len(TREND_MAERKTE), 1)
+            units = trend_groesse(anteil, entry, fx, min_size)
+        else:
+            units = trend_groesse(risiko_eur, dist, fx, min_size)
         if units <= 0:
             if d["hinweis"].get(sym) != heute:
                 d["hinweis"][sym] = heute
-                meldungen.append(f"ℹ️ Trend {sym} {richtung}: Mindestgröße wäre mehr als 1,5 × das Risiko "
-                                 f"({RISIKO_PCT:g} % = {risiko_eur:.2f} €) - kein Einstieg")
+                grenze = (f"Anteil je Markt ({anteil:.2f} €)" if STRATEGIE == "sma"
+                          else f"Risiko ({RISIKO_PCT:g} % = {risiko_eur:.2f} €)")
+                meldungen.append(f"ℹ️ Trend {sym} {richtung}: Mindestgröße wäre mehr als 1,5 × {grenze} - kein Einstieg")
             continue
         if units * entry / fx > depot * 0.5:
             meldungen.append(f"⛔ Trend {sym}: Positionswert über 50 % des Depots - kein Einstieg")
@@ -13134,6 +13190,14 @@ def trend_einstiege(h, d, positionen, jetzt):
         if text.startswith("✅"):
             rec["units"] = units
             d["positionen"].append(rec)
+            if STRATEGIE == "sma":
+                meldungen.append(f"📈 SMA-EINSTIEG {sym} {richtung}\nGröße {units:g} @ ≈ {entry:g} "
+                                 f"(≈ {units * entry / fx:.0f} €)\nNotfall-Stop {sl:g} ({SMA_STOP_ATR:g} × Tagesspanne)\n"
+                                 f"Risiko bis zum Stop ≈ {units * dist / fx:.2f} €\n"
+                                 f"Ausstieg, wenn SMA {SMA_KURZ} <= SMA {SMA_LANG} | Kerze vom {bar}")
+                positionen = positionen + [{"market": {"epic": epic}}]
+                offen_epics.add(epic)
+                continue
             meldungen.append(f"📈 TREND-EINSTIEG {sym} {richtung}\nGröße {units:g} @ ≈ {entry:g}\n"
                              f"Stop {sl:g} ({TREND_SL_ATR:g} × Tagesspanne {atr_d:.4g}) | kein festes Ziel\n"
                              f"Risiko ≈ {units * dist / fx:.2f} € ({RISIKO_PCT:g} % des Depots)\n"
@@ -13207,6 +13271,28 @@ def trend_verwalten(h, d, positionen, jetzt):
         if vz * (kurs - p["sl"]) <= 0:
             if p.get("virtuell"):
                 _trend_abschluss(d, p, p["sl"], "Stop", jetzt)
+            continue
+        if p.get("regel") == "sma":                      # v17.1: fester Stop, Ausstieg am Durchschnittswechsel
+            if vz * (kurs - p["best"]) > 0:
+                p["best"] = kurs
+            try:
+                st = sma_stand(h, p["epic"])
+            except Exception as e:
+                logging.debug(f"SMA {p['sym']}: {e}")
+                continue
+            if not st or not st[1] or st[3] <= p["bar"]:
+                continue
+            if p.get("virtuell"):
+                _trend_abschluss(d, p, kurs, "SMA-Wechsel", jetzt)
+                continue
+            m = _trend_markt(h, p["epic"])
+            if not m or not m[2] or not konto_vor_order():    # Markt zu: naechster Lauf
+                continue
+            ok = all(requests.delete(f"{CAPITAL_URL}/positions/{x['position']['dealId']}", headers=h,
+                                     timeout=10).status_code in (200, 204) for x in deals)
+            if ok:
+                r = _trend_abschluss(d, p, kurs, "SMA-Wechsel", jetzt)
+                meldungen.append(f"🔁 SMA {p['sym']} geschlossen (SMA {SMA_KURZ} <= SMA {SMA_LANG}): ≈ {r:+.2f} R")
             continue
         if jetzt - p["start"] > TREND_MAX_TAGE * 86400:
             if p.get("virtuell"):
@@ -13302,8 +13388,10 @@ def trend_bericht(h=None):
             positionen = []
     z = [f"📈 TREND-STRATEGIE: {'AN' if trend_aktiv() else 'AUS (STRATEGIE=' + STRATEGIE + ')'}",
          f"Märkte echt: {', '.join(TREND_MAERKTE)}",
-         f"Stop {TREND_SL_ATR:g} × Tagesspanne, Nachziehen {TREND_TRAIL_ATR:g} ×, ab +{TREND_SICHERN_AB_R:g} R "
-         f"{TREND_SICHERN_PCT:g} % gesichert | Risiko {RISIKO_PCT:g} % je Trade", ""]
+         (f"Regel SMA {SMA_KURZ}/{SMA_LANG}, nur Kauf | Notfall-Stop {SMA_STOP_ATR:g} × Tagesspanne | "
+          f"Anteil je Markt: Depot / {len(TREND_MAERKTE)}") if STRATEGIE == "sma" else
+         (f"Stop {TREND_SL_ATR:g} × Tagesspanne, Nachziehen {TREND_TRAIL_ATR:g} ×, ab +{TREND_SICHERN_AB_R:g} R "
+          f"{TREND_SICHERN_PCT:g} % gesichert | Risiko {RISIKO_PCT:g} % je Trade"), ""]
     for titel, virt in (("ECHTE POSITIONEN", False), ("VIRTUELL (nur Protokoll)", True)):
         offen = [p for p in d["positionen"] if bool(p.get("virtuell")) == virt]
         z.append(f"{titel}: {len(offen)} offen")
@@ -14247,12 +14335,16 @@ Komutlar: /help
     else:
         konfig_uyarilar.append("⚠️ CAPITAL_ACCOUNT_ID fehlt in der .env - NEXUS handelt im Konto, das Capital.com "
                                "gerade aktiv hat (andere Programme mit denselben Zugangsdaten können es umstellen)")
-    if trend_aktiv():
+    if trend_aktiv() and STRATEGIE == "sma":
+        konfig_uyarilar.append(f"📈 STRATEGIE=sma: {', '.join(TREND_MAERKTE)} | SMA {SMA_KURZ}/{SMA_LANG}, nur Kauf | "
+                               f"Notfall-Stop {SMA_STOP_ATR:g}×ATR | Depot / {len(TREND_MAERKTE)} je Markt | "
+                               f"alter Ablauf eröffnet nichts - /trend")
+    elif trend_aktiv():
         konfig_uyarilar.append(f"📈 STRATEGIE=trend: {', '.join(TREND_MAERKTE)} | Stop {TREND_SL_ATR:g}×ATR, "
                                f"Nachziehen {TREND_TRAIL_ATR:g}×ATR, ab +{TREND_SICHERN_AB_R:g} R {TREND_SICHERN_PCT:g} % "
                                f"gesichert | Risiko {RISIKO_PCT:g} % | alter Ablauf eröffnet nichts - /trend")
-    elif STRATEGIE == "trend":
-        konfig_uyarilar.append("⚠️ STRATEGIE=trend, aber nexus_backtest.py fehlt - es läuft der alte Ablauf")
+    elif STRATEGIE in ("trend", "sma"):
+        konfig_uyarilar.append(f"⚠️ STRATEGIE={STRATEGIE}, aber nexus_backtest.py fehlt - es läuft der alte Ablauf")
     konfig_uyarilar.append(("🔍 Schattenmodus: an" + (f", KI-Frage alle {SCHATTEN_KI_MIN} Min" if SCHATTEN_KI else ", ohne KI")
                             + " - nur Protokoll, Bericht: /schatten") if SCHATTEN_AKTIV else "🔍 Schattenmodus: aus")
     konfig_uyarilar.append(f"📊 KI-Budget: {KI_BUDGET_STUNDE if KI_BUDGET_STUNDE > 0 else 'ohne Grenze'} Aufrufe/Stunde"
