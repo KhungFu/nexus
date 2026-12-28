@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v17.0.2"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v17.0.3"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -11994,9 +11994,28 @@ def handle_trend(message):
         h = capital_session.get_headers()
         with _trend_lock:
             text = trend_bericht(h)
-        _bot_send_raw(MY_CHAT_ID, text)
+        try:
+            geb = gebuehren_kurz(h)                   # v17.0.3: Uebernachtgebuehren (nur lesend)
+        except Exception as e:
+            geb = f"🌙 Übernachtgebühren: nicht lesbar ({str(e)[:100]})"
+        if len(text) + len(geb) < 4000:               # Telegram-Grenze: sonst zweite Nachricht
+            _bot_send_raw(MY_CHAT_ID, text + "\n\n" + geb)
+        else:
+            _bot_send_raw(MY_CHAT_ID, text)
+            _bot_send_raw(MY_CHAT_ID, geb[:4000])
     except Exception as e:
         _bot_send_raw(MY_CHAT_ID, f"📈 Trend: {str(e)[:200]}")
+
+
+@bot.message_handler(commands=CMD('gebuehren'))
+def handle_gebuehren(message):
+    """v17.0.3: /gebuehren [Tage] - Hebel, Saetze und gebuchte Uebernachtgebuehren (nur lesend)."""
+    try:
+        teile = (message.text or "").split()
+        tage = min(90, max(1, int(teile[1]))) if len(teile) > 1 and teile[1].isdigit() else 30
+        _bot_send_raw(MY_CHAT_ID, gebuehren_bericht(capital_session.get_headers(konto_pruefen=True), tage)[:4000])
+    except Exception as e:
+        _bot_send_raw(MY_CHAT_ID, f"🌙 Gebühren: {str(e)[:200]}")
 
 
 @bot.message_handler(func=lambda message: True)
@@ -13321,6 +13340,167 @@ def trend_bericht(h=None):
                          + (f" / {v['eur']:+.2f} €" if v.get("eur") is not None else "") + f" ({v['grund']})")
         z.append("")
     return "\n".join(z).strip()
+
+
+# ============================================================
+# v17.0.3: UEBERNACHTGEBUEHREN - nur lesend, aendert keine Handelsregel und keine Einstellung.
+# Hebel je Anlageklasse (/accounts/preferences), Saetze je Markt (/markets/{epic}), erwartete
+# Gebuehr je Nacht und die wirklich gebuchten Betraege aus /history/transactions.
+# ============================================================
+# Laut Capital.com-Hilfe kostet Hebel 1:1 keine Uebernachtfinanzierung - ausser bei diesen Maerkten
+# (dazu alle Paare mit TRY). Stand 12/2026; was wirklich gebucht wird, zeigt die Kontohistorie.
+GEBUEHR_TROTZ_1ZU1 = ("NATURALGAS", "USCOCOA", "VIX", "VIXM")
+_GEB_KLASSEN = {"COMMODITIES": "Rohstoffe", "SHARES": "Aktien", "CURRENCIES": "Devisen",
+                "INDICES": "Indizes", "CRYPTOCURRENCIES": "Krypto"}
+_GEB_OHNE = ("TRADE", "DEPOSIT", "WITHDRAWAL", "TRANSFER")
+
+
+def gebuehr_hebel(h):
+    """{Anlageklasse: Hebel} wie im Konto eingestellt. None, wenn nicht lesbar."""
+    r = requests.get(f"{CAPITAL_URL}/accounts/preferences", headers=h, timeout=10)
+    if r.status_code != 200:
+        return None
+    return {k: (v or {}).get("current") for k, v in (r.json().get("leverages") or {}).items()}
+
+
+def gebuehr_markt(h, epic):
+    """Saetze (% je Nacht vom Positionswert, minus = du zahlst), Klasse, Kurs und Waehrung eines Markts."""
+    r = requests.get(f"{CAPITAL_URL}/markets/{epic}", headers=h, timeout=10)
+    if r.status_code != 200:
+        return None
+    d = r.json()
+    i, s = d.get("instrument") or {}, d.get("snapshot") or {}
+    o = i.get("overnightFee") or {}
+    b, a = float(s.get("bid") or 0), float(s.get("offer") or 0)
+    return {"epic": epic, "typ": str(i.get("type") or ""), "waehrung": str(i.get("currency") or ""),
+            "long": o.get("longRate"), "short": o.get("shortRate"), "kurs": (b + a) / 2 if a else b}
+
+
+def _gebuehr_eur(h, betrag, waehrung):
+    """Betrag in Euro; None, wenn kein Wechselkurs lesbar ist."""
+    if waehrung in ("", "EUR"):
+        return betrag
+    q = _trend_markt(h, "EUR" + waehrung)
+    if q and q[0] > 0:
+        return betrag / q[0]
+    return None
+
+
+def gebuehr_je_nacht(h, m, richtung, einheiten, hebel):
+    """(Betrag je Nacht, Waehrung, Erklaerung). Negativ = du zahlst. Betrag None = unbekannt."""
+    lev = (hebel or {}).get(m["typ"])
+    if lev is None:
+        return None, "EUR", "Hebel nicht lesbar"
+    ausnahme = m["epic"] in GEBUEHR_TROTZ_1ZU1 or "TRY" in m["epic"]
+    if float(lev) <= 1 and not ausnahme:
+        return 0.0, "EUR", "Hebel 1:1"
+    satz = m["long"] if richtung == "BUY" else m["short"]
+    if satz is None or not m["kurs"]:
+        return None, "EUR", f"Hebel 1:{float(lev):g}, kein Satz"
+    betrag = float(satz) / 100.0 * einheiten * m["kurs"]
+    eur = _gebuehr_eur(h, betrag, m["waehrung"])
+    grund = f"Hebel 1:{float(lev):g}" + (", Ausnahme trotz 1:1" if float(lev) <= 1 else "")
+    return (betrag, m["waehrung"], grund) if eur is None else (eur, "EUR", grund)
+
+
+def gebuehr_positionen(h, hebel):
+    """Zeilen und Summe (EUR je Nacht) fuer alle offenen Positionen des Kontos."""
+    zeilen, summe, offen = [], 0.0, 0
+    maerkte = {}
+    for x in get_positions(h) or []:
+        epic, p = x["market"]["epic"], x["position"]
+        m = maerkte.get(epic) or gebuehr_markt(h, epic)
+        maerkte[epic] = m
+        betrag, w, grund = gebuehr_je_nacht(h, m, p["direction"], float(p.get("size") or 0), hebel) if m \
+            else (None, "EUR", "Markt nicht lesbar")
+        if betrag is None or w != "EUR":
+            offen += 1
+        else:
+            summe += betrag
+        wert = "?" if betrag is None else f"{betrag:+.4f} {w}"
+        zeilen.append(f"  {epic} {p['direction']} {float(p.get('size') or 0):g}: {wert} je Nacht ({grund})")
+    return zeilen, summe, offen
+
+
+def gebuehr_gebucht(h, tage):
+    """Gebuchte Betraege ausser Trades/Einzahlungen: ({Art: [Anzahl, Summe]}, fehlende Zeitfenster).
+    Capital.com liefert je Abfrage hoechstens 24 h, deshalb Fenster fuer Fenster."""
+    fmt, ende = "%Y-%m-%dT%H:%M:%S", time.time()
+    start, gesehen, arten, fehlt = ende - tage * 86400, set(), {}, 0
+    while start < ende:
+        bis = min(start + 85000, ende)
+        try:
+            r = requests.get(f"{CAPITAL_URL}/history/transactions", headers=h, timeout=15,
+                             params={"from": time.strftime(fmt, time.gmtime(start)),
+                                     "to": time.strftime(fmt, time.gmtime(bis))})
+            trans = r.json().get("transactions") if r.status_code == 200 else None
+        except Exception:
+            trans = None
+        if trans is None:
+            fehlt += 1
+        for t in trans or []:
+            art = str(t.get("transactionType") or "?")
+            key = (t.get("dateUtc") or t.get("date"), t.get("reference"), art, t.get("size"),
+                   t.get("instrumentName"))
+            if art in _GEB_OHNE or key in gesehen:
+                continue
+            gesehen.add(key)
+            try:
+                betrag = float(str(t.get("size")).replace(",", ""))
+            except ValueError:
+                continue
+            a = arten.setdefault(art, [0, 0.0])
+            a[0] += 1
+            a[1] += betrag
+        start = bis
+        time.sleep(0.12)
+    return arten, fehlt
+
+
+def _gebuehr_gebucht_text(h, tage):
+    arten, fehlt = gebuehr_gebucht(h, tage)
+    z = [f"Wirklich gebucht, letzte {tage} Tage (ohne Trades und Einzahlungen):"]
+    z += [f"  {art}: {n} Buchungen, {summe:+.2f}" for art, (n, summe) in sorted(arten.items())] or ["  keine"]
+    if fehlt:
+        z.append(f"  ⚠️ {fehlt} Zeitfenster nicht lesbar - Summe unvollständig")
+    return z
+
+
+def gebuehren_kurz(h, tage=7):
+    """Block fuer /trend: erwartete Gebuehr der offenen Positionen und das Gebuchte der letzten Tage."""
+    if not h:
+        return "🌙 Übernachtgebühren: keine Verbindung zu Capital.com"
+    hebel = gebuehr_hebel(h)
+    zeilen, summe, offen = gebuehr_positionen(h, hebel)
+    z = ["🌙 ÜBERNACHTGEBÜHREN"] + (zeilen or ["  keine offene Position"])
+    if zeilen:
+        z.append(f"  erwartet zusammen: {summe:+.4f} € je Nacht" + (f" (+ {offen} unbekannt)" if offen else ""))
+    return "\n".join(z + _gebuehr_gebucht_text(h, tage) + ["Alles Weitere: /gebuehren"])
+
+
+def gebuehren_bericht(h, tage=30):
+    if not h:
+        return "🌙 Übernachtgebühren: keine Verbindung zu Capital.com"
+    hebel = gebuehr_hebel(h)
+    z = ["🌙 ÜBERNACHTGEBÜHREN", "", "Hebel im Konto:"]
+    z += [f"  {_GEB_KLASSEN.get(k, k)}: 1:{float(v):g}" for k, v in (hebel or {}).items() if v is not None] \
+        or ["  nicht lesbar"]
+    z += ["", "Sätze je Nacht in % vom Positionswert (Kauf / Verkauf, minus = du zahlst).",
+          "Bei Hebel 1:1 fällt laut Capital.com nichts an, außer z. B. Erdgas."]
+    for sym in TREND_MAERKTE:
+        cfg = MARKET_CONFIG.get(sym)
+        m = gebuehr_markt(h, cfg["epic"]) if cfg else None
+        if not m or m["long"] is None:
+            z.append(f"  {sym}: kein Satz lesbar")
+            continue
+        lev = (hebel or {}).get(m["typ"])
+        frei = lev is not None and float(lev) <= 1 and m["epic"] not in GEBUEHR_TROTZ_1ZU1
+        z.append(f"  {sym}: {float(m['long']):+.4f} / {float(m['short'] or 0):+.4f}" + (" → bei dir 0" if frei else ""))
+    zeilen, summe, offen = gebuehr_positionen(h, hebel)
+    z += ["", "Offene Positionen (erwartet):"] + (zeilen or ["  keine"])
+    if zeilen:
+        z.append(f"  zusammen: {summe:+.4f} € je Nacht" + (f" (+ {offen} unbekannt)" if offen else ""))
+    return "\n".join(z + [""] + _gebuehr_gebucht_text(h, tage))
 
 
 def schutz_loop():
