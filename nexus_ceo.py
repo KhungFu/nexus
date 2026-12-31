@@ -908,7 +908,7 @@ META_LEARN_MIN_TRADES= int(os.getenv("META_LEARN_MIN_TRADES","15"))   # Min Trad
 META_LEARN_BLOCK_WR  = float(os.getenv("META_LEARN_BLOCK_WR","0.33")) # Win-Rate unter der geblockt wird
 HEARTBEAT_INTERVAL   = int(os.getenv("HEARTBEAT_INTERVAL",  "6"))     # Heartbeat alle N Zyklen
 SCAN_INTERVAL_SEC    = int(os.getenv("SCAN_INTERVAL_SEC", "21600"))  # 6h (v15.0 Macro-Scan)
-NEXUS_VERSION        = "v17.3.0"                                   # steht in der Startmeldung
+NEXUS_VERSION        = "v17.3.1"                                   # steht in der Startmeldung
 MAX_POSITIONEN       = int(os.getenv("MAX_POSITIONEN", "5"))          # v15.16: max. offene Positionen (vorher fest 5)
 MAX_VERLUSTE_PRO_TAG = int(os.getenv("MAX_VERLUSTE_PRO_TAG", "3"))    # v15.16: so viele Verluste pro Symbol/Tag, dann gesperrt (0 = aus; vorher fest 3)
 SL_ATR_MULT          = float(os.getenv("SL_ATR_MULT", "1.0"))         # v15.17: Stop mind. so viele Tagesspannen (Tages-ATR) vom Kurs; 0 = aus (fest 1.5% wie vorher)
@@ -6960,6 +6960,9 @@ def volatilite_kontrol(h):
     >-18%:         NOTFALL - tum pozisyonlari kapat
     """
     pozisyonlar = get_positions(h)
+    if ki_aktiv():      # v17.3.1: KI-Positionen haben ihren eigenen Stop beim Broker - Kara Kugu gilt fuer sie nicht
+        ausgenommen = ki_epics()
+        pozisyonlar = [p for p in pozisyonlar if p['market']['epic'] not in ausgenommen]
     kapatilanlar = []
 
     # NOTFALL KONTROL ONCE: Herhangi biri >-18% mi?
@@ -13759,6 +13762,12 @@ def ki_marktdaten(h, maerkte):
     return zeilen, atr
 
 
+def ki_ohne_duerre(text):
+    """v17.3.1: 'wenig Regen in wenigen Tagen' sagt ohne Jahreszeit und Land nichts ueber Duerre - weglassen."""
+    teile = [t.strip() for t in str(text or "").split("|")]
+    return " | ".join(t for t in teile if t and t != "Normal" and not t.startswith("Kuraklik"))
+
+
 def ki_zusatzdaten(maerkte):
     z = []
 
@@ -13771,9 +13780,12 @@ def ki_zusatzdaten(maerkte):
                 z.append(f"{titel}: {str(x)[:n]}")
         except Exception as e:
             logging.debug(f"KI-Zusatz {titel}: {e}")
-    dazu("Wetter Agrar (USA)", lambda: get_weather_signal("AGRAR"))
+    dazu("Wetter Agrar (USA)", lambda: ki_ohne_duerre(get_weather_signal("AGRAR").get("notes")))
     dazu("Wetter Energie", lambda: get_weather_signal("ENERGY"))
-    dazu("Wetter weltweit", lambda: get_global_commodity_weather().get("alerts"), 500)
+    dazu("Wetter weltweit", lambda: "; ".join(
+        f"{rohstoff} ({w.get('zone', '?')}): {ki_ohne_duerre(w.get('reasons'))}"
+        for rohstoff, w in (get_global_commodity_weather().get("data") or {}).items()
+        if ki_ohne_duerre(w.get("reasons"))), 500)
     dazu("Öl-Lager (EIA)", get_eia_petroleum)
     dazu("Gas-Lager (EIA)", get_eia_natgas_storage)
     dazu("COT Gold", lambda: get_cot_positioning("GOLD"), 150)
@@ -14955,7 +14967,7 @@ Komutlar: /help
             konfig_uyarilar.append(f"⚠️ STIMMEN_REGELN/NOETIG prüfen: unbekannt {STIMMEN_UNBEKANNT or '-'}, "
                                    f"{STIMMEN_NOETIG} nötig bei {len(STIMMEN_REGELN)} Regeln")
         if ki_aktiv():
-            konfig_uyarilar.append(f"🧠 KI-Tagebuch: KI {KI_ANTEIL:g} % (bis {KI_MAX_POSITIONEN} Positionen, {KI_HALTEDAUER} Tage), "
+            konfig_uyarilar.append(f"🧠 KI-Tagebuch: KI {KI_ANTEIL:g} % (max. {KI_MAX_POSITIONEN} Positionen, {KI_HALTEDAUER} Tage, ohne Kara Kugu), "
                                    f"Regeln {100 - KI_ANTEIL:g} % - /tagebuch")
     elif trend_aktiv() and STRATEGIE == "sma":
         konfig_uyarilar.append(f"📈 STRATEGIE=sma: {', '.join(TREND_MAERKTE)} | SMA {SMA_KURZ}/{SMA_LANG}, nur Kauf | "
